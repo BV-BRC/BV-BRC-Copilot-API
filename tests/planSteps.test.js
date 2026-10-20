@@ -138,6 +138,32 @@ describe('mapOrchestratorEvent plan steps', () => {
         expect(mockEmitSSE.mock.calls[0][2].step_outputs).toEqual({ submission_ids: ['sub_1', 'sub_2'] });
     });
 
+    test('a step that asked with ask_clarification also sends the questions card', () => {
+        const state = {};
+        const questions = [{ id: 'q_1', question: 'Which segment?', options: ['HA', 'NA'], required: true }];
+        mapOrchestratorEvent('plan_step_needs_input', { ...CTX, agent: 'data', question: '1. Which segment?',
+            questions }, {}, state);
+        const types = mockEmitSSE.mock.calls.map((c) => c[1]);
+        expect(types).toEqual(['plan_step_needs_input', 'ask_questions']);
+        const card = mockEmitSSE.mock.calls[1][2].card;
+        expect(card).toEqual({ card_type: 'clarification', card_payload: { questions, agent: 'data',
+            plan_step: CTX } });
+        expect(state.card).toBe(card);
+    });
+
+    test('a step that asked in plain text sends no card', () => {
+        const state = {};
+        mapOrchestratorEvent('plan_step_needs_input', { ...CTX, agent: 'service', question: 'Which genome?' }, {}, state);
+        expect(mockEmitSSE.mock.calls.map((c) => c[1])).toEqual(['plan_step_needs_input']);
+        expect(state.card).toBeUndefined();
+    });
+
+    test('ask_questions keeps the agent that asked on the card', () => {
+        const state = {};
+        mapOrchestratorEvent('ask_questions', { agent: 'data', questions: [{ id: 'q_1', question: 'Q?' }] }, {}, state);
+        expect(state.card.card_payload.agent).toBe('data');
+    });
+
     test('plan_step_completed forwards step_outputs', () => {
         mapOrchestratorEvent('plan_step_completed', { ...CTX, step_outputs: { groups: [GROUP] } }, {}, {});
         expect(mockEmitSSE.mock.calls[0][2].step_outputs).toEqual({ groups: [GROUP] });

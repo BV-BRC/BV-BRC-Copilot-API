@@ -518,6 +518,31 @@ function mapOrchestratorEvent(eventType, eventData, responseStream, state) {
         agent: eventData.agent,
         timestamp: new Date().toISOString()
       });
+      // The step agent asked with ask_clarification: show its questions as
+      // the clickable card too.  Its answers go through the plan-step reply
+      // path (the paused step re-runs with them), and the card is stored on
+      // this message so it survives a reload.
+      if (Array.isArray(eventData.questions) && eventData.questions.length > 0) {
+        const stepQuestionsCard = {
+          card_type: 'clarification',
+          card_payload: {
+            questions: eventData.questions,
+            agent: eventData.agent || null,
+            plan_step: {
+              plan_id: eventData.plan_id,
+              step_id: eventData.step_id,
+              step_index: eventData.step_index
+            }
+          }
+        };
+        emitSSE(responseStream, 'ask_questions', {
+          questions: eventData.questions,
+          agent: eventData.agent || null,
+          card: stepQuestionsCard,
+          timestamp: new Date().toISOString()
+        });
+        state.card = stepQuestionsCard;
+      }
       break;
 
     case 'plan_step_failed':
