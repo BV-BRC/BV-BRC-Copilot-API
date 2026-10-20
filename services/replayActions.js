@@ -9,7 +9,8 @@
 // they match a card already stored in the session -- the user can replay what
 // the assistant prepared, not arbitrary tool calls.
 
-const REPLAYABLE_TOOLS = new Set(['submit_gowe_job', 'create_group']);
+// edit_group asks even in Execute mode, so a replay is the only way it runs.
+const REPLAYABLE_TOOLS = new Set(['submit_gowe_job', 'create_group', 'edit_group']);
 const MAX_REPLAY_ACTIONS = 10;
 
 function isPlainObject(value) {
@@ -30,7 +31,7 @@ function validateReplayActions(actions) {
   const cleaned = [];
   for (const action of actions) {
     if (!isPlainObject(action) || !REPLAYABLE_TOOLS.has(action.tool) || !isPlainObject(action.arguments)) {
-      return { error: 'each replay action needs a tool (submit_gowe_job or create_group) and an arguments object' };
+      return { error: 'each replay action needs a tool (submit_gowe_job, create_group or edit_group) and an arguments object' };
     }
     cleaned.push({
       tool: action.tool,
