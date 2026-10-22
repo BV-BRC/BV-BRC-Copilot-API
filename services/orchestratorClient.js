@@ -59,6 +59,46 @@ const TIMEOUT_MS = config.orchestrator?.timeout_ms || 600000;
  * @param {string|null} mcpServerName - The MCP server prefix from event data
  * @returns {string|null} The qualified tool name, or null if bareName is falsy
  */
+// Progress step fields forwarded from the orchestrator (shared/progress.py).
+const PROGRESS_STEP_FIELDS = [
+  'step_id', 'phase', 'status', 'label', 'detail', 'result', 'agent_label',
+  'ts_ms', 'took_ms', 'transient', 'tool'
+];
+const MAX_STORED_STEPS = 80;
+
+/**
+ * The structured step on an agent_progress event, or null for a legacy
+ * string-only event.
+ */
+function _progressStep(eventData) {
+  if (!eventData || typeof eventData.step_id !== 'string' || typeof eventData.label !== 'string') {
+    return null;
+  }
+  const step = {};
+  for (const key of PROGRESS_STEP_FIELDS) {
+    if (eventData[key] !== undefined && eventData[key] !== null) {
+      step[key] = eventData[key];
+    }
+  }
+  return step;
+}
+
+/**
+ * Keep the turn's steps for the stored message: a later report with the
+ * same step_id updates the earlier one (running -> done); transient notes
+ * (start/done messages) are not kept; at most MAX_STORED_STEPS.
+ */
+function _recordProgressStep(state, step) {
+  if (!state || !Array.isArray(state.progressSteps) || step.transient) return;
+  const idx = state.progressSteps.findIndex((s) => s.step_id === step.step_id);
+  if (idx >= 0) {
+    state.progressSteps[idx] = { ...state.progressSteps[idx], ...step };
+    return;
+  }
+  if (state.progressSteps.length >= MAX_STORED_STEPS) return;
+  state.progressSteps.push({ ...step });
+}
+
 function _qualifyToolName(bareName, mcpServerName) {
   if (!bareName) return null;
   // If already qualified (contains a dot), return as-is
@@ -274,15 +314,21 @@ function mapOrchestratorEvent(eventType, eventData, responseStream, state) {
       });
       break;
 
-    case 'agent_progress':
+    case 'agent_progress': {
+      const step = _progressStep(eventData);
+      if (step) {
+        _recordProgressStep(state, step);
+      }
       emitSSE(responseStream, 'progress', {
         agent: eventData.agent || null,
-        message: eventData.message || '',
+        message: eventData.message || (step && step.label) || '',
         progress: eventData.progress != null ? eventData.progress : 0,
         total: eventData.total != null ? eventData.total : null,
+        ...(step || {}),
         timestamp: new Date().toISOString()
       });
       break;
+    }
 
     case 'agent_tool_call':
       emitSSE(responseStream, 'tool_selected', {
@@ -627,7 +673,11 @@ async function streamFromOrchestrator(orchestratorRequest, responseStream, shoul
     sentResultForUi: false,
     autoSubmitted: false,
     error: null,
-    plan: null
+    plan: null,
+    // Structured progress steps this turn showed (shared/progress.py),
+    // merged by step_id; saved on the assistant message as
+    // agent_metadata.steps so the "What I did" section survives a reload.
+    progressSteps: []
   };
 
   return new Promise((resolve, reject) => {
@@ -1242,7 +1292,8 @@ async function executeOrchestratorLoop(opts) {
       decision: state.decision,
       elapsed_ms: state.elapsedMs,
       ...(state.routingOverride ? { routing_override: state.routingOverride } : {}),
-      ...(state.handoff ? { handoff: state.handoff } : {})
+      ...(state.handoff ? { handoff: state.handoff } : {}),
+      ...(state.progressSteps && state.progressSteps.length ? { steps: state.progressSteps } : {})
     }
   };
 
@@ -1582,7 +1633,8 @@ async function executeOrchestratorLoop(opts) {
       decision: state.decision,
       elapsed_ms: state.elapsedMs,
       ...(state.routingOverride ? { routing_override: state.routingOverride } : {}),
-      ...(state.handoff ? { handoff: state.handoff } : {})
+      ...(state.handoff ? { handoff: state.handoff } : {}),
+      ...(state.progressSteps && state.progressSteps.length ? { steps: state.progressSteps } : {})
     }
   };
 }
@@ -1617,6 +1669,8 @@ async function checkOrchestratorHealth() {
 
 
 module.exports = {
+  _progressStep,
+  _recordProgressStep,
   executeOrchestratorLoop,
   checkOrchestratorHealth,
   streamFromOrchestrator,
