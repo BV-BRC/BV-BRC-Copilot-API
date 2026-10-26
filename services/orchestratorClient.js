@@ -31,6 +31,7 @@ const { buildConversationContext, buildWorkflowAwareHistory } = require('./memor
 const { registerWorkflowWatch } = require('./workflowMonitorService');
 const { stepUpdateFromEvent, applyStepUpdates, findPlanMessage, mergeCompletedResults } = require('./planSteps');
 const { internalKeyHeaders } = require('./internalKey');
+const { fitForStorage, jsonBytes, minimalMessage } = require('./storedMessage');
 const logger = createLogger('OrchestratorClient');
 
 const ORCHESTRATOR_URL = config.orchestrator?.url || 'http://140.221.78.15:9000';
@@ -124,63 +125,6 @@ function _workspacePathFromToken(authToken) {
   if (!match) return null;
   const user = match[1].trim();
   return user ? `/${user}/home` : null;
-}
-
-/**
- * Build a tool call envelope from agent result_for_ui data.
- *
- * The frontend expects a `call` object on final_response with:
- *   { tool, arguments_executed, replayable, replay, rql_replay }
- *
- * The orchestrator's result_for_ui contains the raw agent result,
- * which may have tool_trace entries with arguments. We construct
- * a compatible envelope from whatever is available.
- */
-function _buildCallEnvelope(toolName, resultForUi) {
-  if (!resultForUi) return null;
-
-  const envelope = {
-    tool: toolName || null,
-    replayable: false,
-  };
-
-  // Extract arguments from the last *successful* tool_trace entry
-  // (mirrors the error-skipping logic used in lastToolName extraction)
-  if (Array.isArray(resultForUi.tool_trace) && resultForUi.tool_trace.length > 0) {
-    let lastExec = null;
-    for (let i = resultForUi.tool_trace.length - 1; i >= 0; i--) {
-      if (!resultForUi.tool_trace[i].error) {
-        lastExec = resultForUi.tool_trace[i];
-        break;
-      }
-    }
-    // Fallback to last entry if all had errors
-    if (!lastExec) {
-      lastExec = resultForUi.tool_trace[resultForUi.tool_trace.length - 1];
-    }
-    envelope.arguments_executed = lastExec.arguments || {};
-  }
-
-  // For query collection results: look for rql_replay / queryUrl
-  // These may be in the result_for_ui directly if the agent returned them
-  if (resultForUi.rqlQueryUrl || resultForUi.rql_query_url || resultForUi.queryUrl) {
-    envelope.replayable = true;
-    envelope.rql_replay = {
-      data_api_url: resultForUi.rqlQueryUrl || resultForUi.rql_query_url || resultForUi.queryUrl || null,
-    };
-  }
-
-  // For workspace results: include the result data
-  if (resultForUi.items || resultForUi.ui_grids) {
-    envelope.result = resultForUi;
-  }
-
-  // For workflow results: include the manifest
-  if (resultForUi.manifest) {
-    envelope.result = resultForUi.manifest;
-  }
-
-  return envelope;
 }
 
 // ---------------------------------------------------------------------------
@@ -428,11 +372,6 @@ function mapOrchestratorEvent(eventType, eventData, responseStream, state) {
         chunk: eventData.chunk || eventData.text || '',
         tool: state.lastToolName || state.agentsUsed?.[0] || null,
       };
-      // Attach structured result data on the first chunk only
-      if (!state.sentResultForUi && state.lastResultForUi) {
-        payload.call = _buildCallEnvelope(state.lastToolName, state.lastResultForUi);
-        state.sentResultForUi = true;
-      }
       emitSSE(responseStream, 'final_response', payload);
       state.streamedResponse = (state.streamedResponse || '') + (eventData.chunk || eventData.text || '');
       break;
@@ -670,7 +609,6 @@ async function streamFromOrchestrator(orchestratorRequest, responseStream, shoul
     lastToolName: null,
     mcpServerName: null,
     lastResultForUi: null,
-    sentResultForUi: false,
     autoSubmitted: false,
     error: null,
     plan: null,
@@ -1183,7 +1121,6 @@ async function executeOrchestratorLoop(opts) {
           lastToolName: ps.lastToolName || null,
           lastResultForUi: ps.lastResultForUi || null,
           mcpServerName: ps.mcpServerName || null,
-          sentResultForUi: ps.sentResultForUi || false,
           autoSubmitted: ps.autoSubmitted || false,
           error: null,
           plan: ps.plan || null,
@@ -1220,7 +1157,6 @@ async function executeOrchestratorLoop(opts) {
         lastToolName: null,
         lastResultForUi: null,
         mcpServerName: null,
-        sentResultForUi: false,
         autoSubmitted: false,
         streamedResponse: '',
         error: null
@@ -1265,7 +1201,6 @@ async function executeOrchestratorLoop(opts) {
         lastToolName: null,
         lastResultForUi: null,
         mcpServerName: null,
-        sentResultForUi: false,
         autoSubmitted: false,
         streamedResponse: '',
         error: null
@@ -1282,8 +1217,6 @@ async function executeOrchestratorLoop(opts) {
     content: state.responseText || state.streamedResponse || '',
     timestamp: new Date().toISOString(),
     model: model || null,
-    source_tool: state.agentsUsed?.[0] || null,
-    ui_source_tool: state.agentsUsed?.[0] || null,
     ...(state.usage ? { usage: state.usage } : {}),
     agent_metadata: {
       orchestrator: true,
@@ -1302,7 +1235,7 @@ async function executeOrchestratorLoop(opts) {
   // ask_questions SSE event, and the user's eventual answers are persisted as
   // user_clarification.
   const assistantContentEmpty = !assistantMessage.content || String(assistantMessage.content).trim() === '';
-  const assistantToolName = String(assistantMessage.ui_source_tool || assistantMessage.source_tool || '');
+  const assistantToolName = String(state.agentsUsed?.[0] || '');
 
   // A message carrying the questions' card is always kept: after a reload
   // the chat renders the unanswered questions from it (2026-10-15; before,
@@ -1337,19 +1270,10 @@ async function executeOrchestratorLoop(opts) {
     assistantMessage._skip_persist = true;
   }
 
-  // Attach resolved tool name for frontend routing
-  if (state.lastToolName) {
-    assistantMessage.source_tool = state.lastToolName;
-    assistantMessage.ui_source_tool = state.lastToolName;
-  }
-  // Attach result_for_ui for rich rendering (data grids, workflow cards, etc.)
-  if (state.resultForUi && Object.keys(state.resultForUi).length > 0) {
-    const callEnvelope = _buildCallEnvelope(state.lastToolName, state.resultForUi);
-    assistantMessage.tool_call = callEnvelope;
-    assistantMessage.ui_tool_call = callEnvelope;
-    // Also store the full result for rich rendering metadata
-    assistantMessage.result_for_ui = state.resultForUi;
-  }
+  // Not stored (2026-10-26): result_for_ui, tool_call / ui_tool_call,
+  // source_tool / ui_source_tool.  Nothing read them back from MongoDB (the
+  // grid cards they fed were removed), and a workspace listing's UI data made
+  // one answer 24 MB, over the 16 MB document limit (services/storedMessage.js).
 
   // ------------------------------------------------------------------
   // Attach plan metadata from the Planning Agent.
@@ -1357,8 +1281,6 @@ async function executeOrchestratorLoop(opts) {
   if (state.plan) {
     assistantMessage.plan = state.plan;
     assistantMessage.isPlan = true;
-    assistantMessage.source_tool = 'planning_agent';
-    assistantMessage.ui_source_tool = 'planning_agent';
   }
 
   // ------------------------------------------------------------------
@@ -1367,8 +1289,8 @@ async function executeOrchestratorLoop(opts) {
   // The full manifest (with steps, params, service names) is stored so
   // that persisted messages can re-render workflow cards without
   // needing to re-fetch from the workflow engine.  The frontend reads
-  // ``message.workflowData`` (aliased from ``message.workflow`` on
-  // load) and expects at minimum: workflow_id, workflow_name, steps[],
+  // ``message.workflow`` (the sidebar's session workflow list) and expects
+  // at minimum: workflow_id, workflow_name, steps[],
   // execution_metadata.{status, is_planned, workflow_id}.
   // ------------------------------------------------------------------
   const rui = state.resultForUi || {};
@@ -1410,8 +1332,6 @@ async function executeOrchestratorLoop(opts) {
       assistantMessage.workflow.manifest = manifest;
     }
 
-    // Also store as workflowData so the frontend can find it directly
-    assistantMessage.workflowData = assistantMessage.workflow;
 
     // Register workflow_id on the session for session-level tracking
     if (session_id) {
@@ -1483,7 +1403,6 @@ async function executeOrchestratorLoop(opts) {
     if (manifest) {
       assistantMessage.workflow.manifest = manifest;
     }
-    assistantMessage.workflowData = assistantMessage.workflow;
 
     sessionLogger.warn('Workflow planned but not persisted to engine', {
       workflow_id: workflowId,
@@ -1559,8 +1478,34 @@ async function executeOrchestratorLoop(opts) {
       // See assistantMessage._skip_persist above.
       messagesToSave = messagesToSave.filter(m => !(m && m._skip_persist === true));
 
+      // A message too big to store loses its diagnostics, never its answer.
+      messagesToSave = messagesToSave.map((m) => {
+        const { message: fitted, trimmed } = fitForStorage(m);
+        if (trimmed.length) {
+          sessionLogger.warn('Message too large to store in full; trimmed', {
+            session_id, message_id: m.message_id, role: m.role, bytes: jsonBytes(m), trimmed,
+          });
+        }
+        return fitted;
+      });
+
       if (messagesToSave.length > 0) {
-        const pushed = await addMessagesToSession(session_id, messagesToSave);
+        let pushed;
+        try {
+          pushed = await addMessagesToSession(session_id, messagesToSave);
+        } catch (saveErr) {
+          // Log what MongoDB said (the wrapper's own message says nothing),
+          // then save the answer itself so the chat does not lose the turn.
+          const cause = saveErr.originalError || saveErr;
+          sessionLogger.error('Failed to save chat; retrying with the answer only', {
+            error: saveErr.message,
+            cause: cause.message,
+            code: cause.code || cause.codeName || null,
+            bytes: messagesToSave.map(jsonBytes),
+          });
+          pushed = await addMessagesToSession(session_id, messagesToSave.map(m => minimalMessage(m)));
+          sessionLogger.info('Saved the answer-only version of the turn', { session_id });
+        }
         if (!pushed || pushed.matchedCount === 0) {
           sessionLogger.error('Saving messages matched no session document; turn not persisted', {
             session_id,
@@ -1574,7 +1519,8 @@ async function executeOrchestratorLoop(opts) {
       });
 
     } catch (err) {
-      sessionLogger.error('Failed to save chat', { error: err.message });
+      const cause = err.originalError || err;
+      sessionLogger.error('Failed to save chat', { error: err.message, cause: cause.message, code: cause.code || null });
     }
   }
 
@@ -1601,11 +1547,8 @@ async function executeOrchestratorLoop(opts) {
         chunk: state.responseText,
         tool: state.lastToolName || state.agentsUsed?.[0] || null,
       };
-      if (state.lastResultForUi) {
-        payload.call = _buildCallEnvelope(state.lastToolName, state.lastResultForUi);
-        if (state.card) {
-          payload.card = state.card;
-        }
+      if (state.lastResultForUi && state.card) {
+        payload.card = state.card;
       }
       emitSSE(responseStream, 'final_response', payload);
     }

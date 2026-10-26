@@ -684,14 +684,6 @@ router.get('/get-session-messages', requireAuth, requireSessionOwner, async (req
 
         const messages = await getSessionMessages(session_id);
 
-        // Debug: Log messages with tool_call before sending to frontend
-        console.log('********** Messages being sent to frontend **********');
-        messages.forEach((msg, idx) => {
-            if (msg.tool_call) {
-                console.log(`Message ${idx} has tool_call:`, msg.tool_call);
-            }
-        });
-
         const workflowRows = mapWorkflowIdsToGridRows(workflowIds);
         const workflowGrid = buildGridEnvelope('workflow', {
             source: 'bvbrc-copilot-session',

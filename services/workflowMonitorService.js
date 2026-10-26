@@ -294,7 +294,6 @@ async function checkAndHandleWorkflow(watch, collection) {
       step_index: watch.step_index
     }
   };
-  message.workflowData = message.workflow;
 
   // Write to MongoDB
   try {
