@@ -1191,55 +1191,37 @@ async function executeOrchestratorLoop(opts) {
   }
 
   // ------------------------------------------------------------------
-  // Attach workflow metadata from Service2 planning results.
+  // Jobs the service agent submitted this turn (not from a plan step).
   //
-  // The full manifest (with steps, params, service names) is stored so
-  // that persisted messages can re-render workflow cards without
-  // needing to re-fetch from the workflow engine.  The frontend reads
-  // ``message.workflow`` (the sidebar's session workflow list) and expects
-  // at minimum: workflow_id, workflow_name, steps[],
-  // execution_metadata.{status, is_planned, workflow_id}.
+  // populate.py / replay.py set workflow_id (the GoWe workflow) and
+  // persisted on a submission.  Register a workflow watch per submission so
+  // the Bull poller writes the completion message, and record the ids on
+  // the session.  message.workflow is kept small: only the session
+  // workflows panel reads it (workflow_id).  The old Service2 card fields
+  // (manifest, workflow_plan, steps) were never set by the GoWe service
+  // agent and are gone (dead code cleanup G9).
   // ------------------------------------------------------------------
   const rui = state.resultForUi || {};
   const workflowId = rui.workflow_id || null;
   const workflowPersisted = rui.persisted === true;
-  const manifest = rui.manifest || null;
-  const workflowPlan = rui.workflow_plan || null;
-  const workflowName = manifest?.workflow_name || workflowPlan?.workflow_name || null;
-  const steps = manifest?.steps || workflowPlan?.steps || [];
-
-  // Determine workflow status based on whether it was auto-submitted
   const wasAutoSubmitted = !!state.autoSubmitted;
-  const workflowStatus = wasAutoSubmitted ? 'pending' : 'planned';
 
   // Collect all submission IDs (batch support)
   const submissionIds = (Array.isArray(rui.submission_ids) && rui.submission_ids.length > 0)
     ? rui.submission_ids
     : (rui.submission_id ? [rui.submission_id] : []);
 
-  if (workflowId && workflowPersisted) {
+  if (workflowId) {
     assistantMessage.workflow = {
       workflow_id: workflowId,
-      workflow_name: workflowName,
-      status: workflowStatus,
-      persisted: true,
+      status: wasAutoSubmitted ? 'pending' : 'planned',
+      persisted: workflowPersisted,
       auto_submitted: wasAutoSubmitted,
       submission_ids: submissionIds,
-      steps,
-      step_count: steps.length,
-      execution_metadata: {
-        workflow_id: workflowId,
-        status: workflowStatus,
-        is_planned: !wasAutoSubmitted,
-        is_submitted: wasAutoSubmitted,
-      },
     };
-    // Include the full manifest so the workflow card can render params
-    if (manifest) {
-      assistantMessage.workflow.manifest = manifest;
-    }
+  }
 
-
+  if (workflowId && workflowPersisted) {
     // Register workflow_id on the session for session-level tracking
     if (session_id) {
       addWorkflowIdToSession(session_id, workflowId).catch(err => {
@@ -1251,18 +1233,14 @@ async function executeOrchestratorLoop(opts) {
     }
 
     // Register workflow watches so the Bull queue poller monitors completion.
-    // Handles both single (submission_id) and batch (submission_ids) submissions.
     if (wasAutoSubmitted && session_id) {
       // A plan step's job is also announced by plan_workflow_submitted and
       // registered below with its plan context.  Registering it here too
       // made two watch records (concurrent upserts both inserted) and two
       // completion messages (live, 2026-10-15).
       const planSubIds = new Set((state.planWorkflowSubmissions || []).map(s => s.submission_id));
-      const submissionIds = ((Array.isArray(rui.submission_ids) && rui.submission_ids.length > 0)
-        ? rui.submission_ids
-        : (rui.submission_id ? [rui.submission_id] : []))
-        .filter(subId => !planSubIds.has(subId));
-      for (const subId of submissionIds) {
+      const watchIds = submissionIds.filter(subId => !planSubIds.has(subId));
+      for (const subId of watchIds) {
         registerWorkflowWatch({
           submission_id: subId,
           workflow_id: workflowId || '',
@@ -1279,39 +1257,12 @@ async function executeOrchestratorLoop(opts) {
         addWorkflowIdToSession(session_id, subId).catch(() => {});
       }
       sessionLogger.info('Registered workflow watches', {
-        count: submissionIds.length,
-        submission_ids: submissionIds
+        count: watchIds.length,
+        submission_ids: watchIds
       });
     }
-
-    sessionLogger.info('Workflow metadata attached to message', {
-      workflow_id: workflowId,
-      status: workflowStatus,
-      auto_submitted: wasAutoSubmitted
-    });
-  } else if (workflowId && !workflowPersisted) {
-    // Persistence failed — record on message so frontend can show warning
-    assistantMessage.workflow = {
-      workflow_id: workflowId,
-      workflow_name: workflowName,
-      status: workflowStatus,
-      persisted: false,
-      auto_submitted: wasAutoSubmitted,
-      submission_ids: submissionIds,
-      steps,
-      step_count: steps.length,
-      execution_metadata: {
-        workflow_id: workflowId,
-        status: workflowStatus,
-        is_planned: !wasAutoSubmitted,
-        is_submitted: wasAutoSubmitted,
-      },
-    };
-    if (manifest) {
-      assistantMessage.workflow.manifest = manifest;
-    }
-
-    sessionLogger.warn('Workflow planned but not persisted to engine', {
+  } else if (workflowId) {
+    sessionLogger.warn('Workflow submitted but not persisted', {
       workflow_id: workflowId,
       auto_submitted: wasAutoSubmitted
     });
