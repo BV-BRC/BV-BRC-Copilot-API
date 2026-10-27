@@ -17,7 +17,7 @@ jest.mock('../services/logger', () => ({
 jest.mock('../services/dbUtils', () => ({}));
 jest.mock('../services/workflowMonitorService', () => ({ registerWorkflowWatch: jest.fn() }));
 jest.mock('../services/memory/conversationContextService', () => ({
-    buildConversationContext: jest.fn(), buildWorkflowAwareHistory: jest.fn(),
+    buildConversationContext: jest.fn(),
 }));
 jest.mock('../services/internalKey', () => ({ internalKeyHeaders: () => ({}) }), { virtual: false });
 

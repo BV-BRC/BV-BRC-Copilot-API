@@ -100,7 +100,7 @@ jest.mock('../services/sessionStreamRegistry', () => ({
 jest.mock('../services/workflowMonitorService', () => ({ registerWorkflowWatch: jest.fn() }));
 
 jest.mock('../services/memory/conversationContextService', () => ({
-    buildConversationContext: jest.fn(), buildWorkflowAwareHistory: jest.fn(),
+    buildConversationContext: jest.fn(),
 }));
 
 const { isSameUser, canAccessSession } = require('../middleware/sessionOwnership');
@@ -256,10 +256,6 @@ describe('requireSessionOwner on session routes', () => {
     });
 
     test.each([
-        ['POST', '/answer-questions', { answers: ['a'], original_query: 'q' }],
-        ['POST', '/plan/p1/approve', { plan: { steps: [{}] } }],
-        ['POST', '/plan/p1/execute-next', {}],
-        ['POST', '/plan/p1/skip-step/s1', {}],
         ['POST', '/register-session', {}],
         ['POST', '/add-workflow-to-session', { workflow_id: 'w' }],
         ['POST', '/update-session-title', { title: 't' }],

@@ -6,7 +6,9 @@
  *    /rag-chunk-search (cross-user search), /mcp/replay-tool-call,
  *    /submit-workflow/:id; and (2026-10-27, dead code cleanup) routes no
  *    page calls: /get-session-files, /get-user-workflow-summary,
- *    /get-user-prompts, /save-prompt.
+ *    /get-user-prompts, /save-prompt, and the old plan routes (/answer-questions,
+ *    /plan/:id/approve, /plan/:id/execute-next, /plan/:id/skip-step/:stepId;
+ *    plan actions go through /copilot-agent with workflow_context).
  *  - /db/get-model-list returns only display fields: no apiKey, endpoint,
  *    queryType, or RAG rag_endpoint / filesystem paths.
  *
@@ -50,7 +52,7 @@ jest.mock('../services/sessionStreamRegistry', () => ({
 }));
 jest.mock('../services/workflowMonitorService', () => ({ registerWorkflowWatch: jest.fn() }));
 jest.mock('../services/memory/conversationContextService', () => ({
-    buildConversationContext: jest.fn(), buildWorkflowAwareHistory: jest.fn(),
+    buildConversationContext: jest.fn(),
 }));
 
 let request;
@@ -105,6 +107,10 @@ describe('removed routes', () => {
         ['GET', '/copilot-api/chatbrc/get-user-workflow-summary'],
         ['GET', '/copilot-api/chatbrc/get-user-prompts'],
         ['POST', '/copilot-api/chatbrc/save-prompt'],
+        ['POST', '/copilot-api/chatbrc/answer-questions'],
+        ['POST', '/copilot-api/chatbrc/plan/p1/approve'],
+        ['POST', '/copilot-api/chatbrc/plan/p1/execute-next'],
+        ['POST', '/copilot-api/chatbrc/plan/p1/skip-step/s1'],
     ])('%s %s is 404', async (method, path) => {
         const r = await request(method, path, method === 'POST' ? { session_id: 's1' } : null);
         expect(r.status).toBe(404);

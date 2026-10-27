@@ -11,7 +11,7 @@ const { PassThrough } = require('stream');
 jest.mock('../services/logger', () => ({ createLogger: () => mockLogger }));
 jest.mock('../services/database', () => ({ connectToDatabase: jest.fn().mockResolvedValue({}) }));
 jest.mock('../services/workflowMonitorService', () => ({ registerWorkflowWatch: jest.fn() }));
-jest.mock('../services/memory/conversationContextService', () => ({ buildConversationContext: jest.fn(), buildWorkflowAwareHistory: jest.fn() }));
+jest.mock('../services/memory/conversationContextService', () => ({ buildConversationContext: jest.fn() }));
 jest.mock('../services/sseUtils', () => ({ emitSSE: (...a) => mockEmit(...a), writeSseEvent: jest.fn() }));
 jest.mock('../services/internalKey', () => ({ internalKeyHeaders: () => ({}) }));
 

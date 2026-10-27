@@ -97,7 +97,6 @@ jest.mock('../services/workflowMonitorService', () => ({
 
 jest.mock('../services/memory/conversationContextService', () => ({
     buildConversationContext: jest.fn(),
-    buildWorkflowAwareHistory: jest.fn(),
 }));
 
 let request;
@@ -519,35 +518,14 @@ describe('POST /execution-question/answer (No)', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Plan routes run in Plan mode (D4 Phase 3)
+// Plan steps run in Plan mode (D4 Phase 3)
 // ---------------------------------------------------------------------------
 
-describe('plan routes run in any execution mode', () => {
+describe('plan steps run in any execution mode', () => {
     const plan = { title: 'Batch assembly', steps: [{ step_id: 's-1', status: 'pending' }, { step_id: 's-2', status: 'pending' }] };
 
-    const cases = [
-        ['approve', `${BASE}/plan/p1/approve`, { plan, session_id: 's1' }],
-        ['execute-next', `${BASE}/plan/p1/execute-next`, { plan, session_id: 's1', current_step_index: 0 }],
-        ['skip-step', `${BASE}/plan/p1/skip-step/s-1`, { plan, session_id: 's1', current_step_index: 0 }],
-    ];
-
-    test.each(cases)('%s runs the turn in plan mode', async (_name, path, body) => {
-        mockGetChatSession.mockResolvedValue({ session_id: 's1', execution_mode: 'plan' });
-        const res = await request('POST', path, body);
-        expect(res.status).toBe(200);
-        expect(mockRunChatTurn).toHaveBeenCalledTimes(1);
-        expect(mockRunChatTurn.mock.calls[0][2].target_agent).toBe('planning');
-    });
-
-    test.each(cases)('%s runs the turn in execute mode', async (_name, path, body) => {
-        mockGetChatSession.mockResolvedValue({ session_id: 's1', execution_mode: 'execute' });
-        const res = await request('POST', path, body);
-        expect(res.status).toBe(200);
-        expect(mockRunChatTurn).toHaveBeenCalledTimes(1);
-    });
-
-    test('/copilot-agent with plan_action execute_next runs in plan mode', async () => {
-        mockGetChatSession.mockResolvedValue({ session_id: 's1', execution_mode: 'plan' });
+    test.each(['plan', 'execute'])('/copilot-agent with plan_action execute_next runs in %s mode', async (mode) => {
+        mockGetChatSession.mockResolvedValue({ session_id: 's1', execution_mode: mode });
         const res = await request('POST', `${BASE}/copilot-agent`, {
             query: 'Execute approved plan', model: 'm', session_id: 's1', stream: true,
             target_agent: 'planning',
@@ -555,14 +533,9 @@ describe('plan routes run in any execution mode', () => {
         });
         expect(res.status).toBe(200);
         expect(mockRunChatTurn).toHaveBeenCalledTimes(1);
-    });
-
-    test('answer-questions still runs', async () => {
-        mockGetChatSession.mockResolvedValue({ session_id: 's1', execution_mode: 'plan' });
-        const res = await request('POST', `${BASE}/answer-questions`, {
-            session_id: 's1', answers: [{ question_id: 'q1', answer: 'x' }], original_query: 'q',
-        });
-        expect(res.status).not.toBe(409);
+        const jobData = mockRunChatTurn.mock.calls[0][2];
+        expect(jobData.target_agent).toBe('planning');
+        expect(jobData.workflow_context.plan_action).toBe('execute_next');
     });
 });
 

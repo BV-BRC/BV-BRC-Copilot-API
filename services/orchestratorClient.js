@@ -27,7 +27,7 @@ const {
   normalizeExecutionMode,
   updatePlanInSession
 } = require('./dbUtils');
-const { buildConversationContext, buildWorkflowAwareHistory } = require('./memory/conversationContextService');
+const { buildConversationContext } = require('./memory/conversationContextService');
 const { registerWorkflowWatch } = require('./workflowMonitorService');
 const { stepUpdateFromEvent, applyStepUpdates, findPlanMessage, mergeCompletedResults } = require('./planSteps');
 const { internalKeyHeaders } = require('./internalKey');
@@ -769,7 +769,6 @@ async function executeOrchestratorLoop(opts) {
   // 1. Build conversation context (same as legacy path)
   // ------------------------------------------------------------------
   let chatSession = null;
-  let conversationSummary = '';
   let recentMessages = [];
 
   if (session_id) {
@@ -797,7 +796,6 @@ async function executeOrchestratorLoop(opts) {
           include_history,
           chatSession
         });
-        conversationSummary = context.summaryText || '';
         // Extract recent messages for the orchestrator
         if (context.recentMessages && Array.isArray(context.recentMessages)) {
           recentMessages = context.recentMessages;
@@ -809,21 +807,6 @@ async function executeOrchestratorLoop(opts) {
           }));
         }
 
-        // Build workflow-aware history with live status from the engine.
-        // This replaces the plain summary with one that includes inline
-        // workflow metadata so the LLM can see planned/running workflows.
-        try {
-          const workflowAwareHistory = await buildWorkflowAwareHistory(
-            chatSession.messages
-          );
-          if (workflowAwareHistory) {
-            conversationSummary = workflowAwareHistory;
-          }
-        } catch (wfErr) {
-          sessionLogger.warn('Failed to build workflow-aware history, using plain context', {
-            error: wfErr.message
-          });
-        }
       } catch (err) {
         sessionLogger.warn('Failed to build conversation context', { error: err.message });
       }
@@ -989,7 +972,6 @@ async function executeOrchestratorLoop(opts) {
     execution_mode,
     user_id: user_id || null,
     auth_token: auth_token || null,
-    conversation_summary: conversationSummary || null,
     recent_messages: recentMessages,
     workspace_path: _workspacePathFromToken(auth_token),
     page_context: system_prompt || null,
