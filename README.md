@@ -154,7 +154,7 @@ The codebase follows a classic MVC-ish layout:
 |-- routes/        # Express routers (chat, db)
 |-- services/      # LLM integrations, Mongo helpers
 |-- middleware/    # Auth & other HTTP middlewares
-|-- utilities/     # Stand-alone scripts & python helpers
+|-- prompts/       # Session title prompt
 |-- bin/launch-…   # Entrypoints for PM2 / docker
 ```
 
