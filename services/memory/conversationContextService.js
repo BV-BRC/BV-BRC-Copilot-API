@@ -1,6 +1,17 @@
 const axios = require('axios');
 const config = require('../../config.json');
-const mcpConfig = require('../mcp/config.json');
+
+// Tool results that keep a legacy message (one with agent_trace, written by
+// the pre-orchestrator agent loop) out of the recent context. Moved here from
+// the retired services/mcp/config.json; nothing writes agent_trace any more.
+const EXCLUDE_FROM_CONTEXT = {
+  unconditional: ['list_jobs'],
+  conditional: {
+    workspace_browse_tool: { result_types: ['list_result', 'search_result'] },
+    list_genome_groups: { result_types: ['search_result'] },
+    list_feature_groups: { result_types: ['search_result'] }
+  }
+};
 const { getChatSession, getSummaryBySessionId } = require('../dbUtils');
 const { createLogger } = require('../logger');
 
@@ -39,7 +50,7 @@ function normalizeContent(content) {
 function shouldExcludeByToolResult(traceEntry) {
   if (!traceEntry || !traceEntry.action) return false;
   
-  const excludeConfig = mcpConfig.global_settings?.exclude_from_context || {};
+  const excludeConfig = EXCLUDE_FROM_CONTEXT;
   const unconditional = excludeConfig.unconditional || [];
   const conditional = excludeConfig.conditional || {};
   

@@ -4,7 +4,9 @@
  *  - Removed routes stay removed: legacy chat paths, the open /chat-only
  *    LLM relay, the unauthenticated /workflow-complete message writer,
  *    /rag-chunk-search (cross-user search), /mcp/replay-tool-call,
- *    /submit-workflow/:id.
+ *    /submit-workflow/:id; and (2026-10-27, dead code cleanup) routes no
+ *    page calls: /get-session-files, /get-user-workflow-summary,
+ *    /get-user-prompts, /save-prompt.
  *  - /db/get-model-list returns only display fields: no apiKey, endpoint,
  *    queryType, or RAG rag_endpoint / filesystem paths.
  *
@@ -31,7 +33,6 @@ jest.mock('../services/dbUtils', () => {
 });
 
 jest.mock('../services/database', () => ({ connectToDatabase: jest.fn().mockResolvedValue({}) }));
-jest.mock('../services/mcp/mcpExecutor', () => ({ executeMcpTool: jest.fn(), isReplayableTool: jest.fn() }));
 jest.mock('../services/logger', () => ({
     createLogger: () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }),
 }));
@@ -100,6 +101,10 @@ describe('removed routes', () => {
         ['POST', '/copilot-api/chatbrc/submit-workflow/w1'],
         ['POST', '/copilot-api/chatbrc/workflow-complete'],
         ['GET', '/copilot-api/chatbrc/rag-chunk-search?session_id=s1'],
+        ['GET', '/copilot-api/chatbrc/get-session-files?session_id=s1'],
+        ['GET', '/copilot-api/chatbrc/get-user-workflow-summary'],
+        ['GET', '/copilot-api/chatbrc/get-user-prompts'],
+        ['POST', '/copilot-api/chatbrc/save-prompt'],
     ])('%s %s is 404', async (method, path) => {
         const r = await request(method, path, method === 'POST' ? { session_id: 's1' } : null);
         expect(r.status).toBe(404);

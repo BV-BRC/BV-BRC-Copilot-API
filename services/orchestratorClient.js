@@ -41,25 +41,9 @@ const HEALTH_ENDPOINT = config.orchestrator?.health_endpoint || '/health';
 const TIMEOUT_MS = config.orchestrator?.timeout_ms || 600000;
 
 // ---------------------------------------------------------------------------
-// Helpers for tool-name qualification and call-envelope construction
+// Progress steps
 // ---------------------------------------------------------------------------
 
-/**
- * Qualify a bare tool name with the MCP server prefix.
- *
- * The sub-agents' tool_trace contains bare LLM-level function names
- * (e.g., "bvbrc_search_data"). The frontend expects MCP-qualified names
- * (e.g., "bvbrc_server.bvbrc_search_data") OR at minimum names that
- * pass indexOf() checks (e.g., containing "bvbrc_search_data").
- *
- * The server prefix (e.g., "bvbrc_server") comes from the agent's
- * mcp_server_name config field, propagated through event data.
- * This avoids hardcoding any server name in the gateway.
- *
- * @param {string} bareName - The bare tool name from tool_trace
- * @param {string|null} mcpServerName - The MCP server prefix from event data
- * @returns {string|null} The qualified tool name, or null if bareName is falsy
- */
 // Progress step fields forwarded from the orchestrator (shared/progress.py).
 const PROGRESS_STEP_FIELDS = [
   'step_id', 'phase', 'status', 'label', 'detail', 'result', 'agent_label',
@@ -98,16 +82,6 @@ function _recordProgressStep(state, step) {
   }
   if (state.progressSteps.length >= MAX_STORED_STEPS) return;
   state.progressSteps.push({ ...step });
-}
-
-function _qualifyToolName(bareName, mcpServerName) {
-  if (!bareName) return null;
-  // If already qualified (contains a dot), return as-is
-  if (bareName.includes('.')) return bareName;
-  // If we have a server name from the agent config, use it
-  if (mcpServerName) return `${mcpServerName}.${bareName}`;
-  // Fallback: return bare name (frontend indexOf matching may still work)
-  return bareName;
 }
 
 /**
@@ -276,8 +250,8 @@ function mapOrchestratorEvent(eventType, eventData, responseStream, state) {
 
     case 'agent_tool_call':
       emitSSE(responseStream, 'tool_selected', {
-        tool: _qualifyToolName(eventData.tool || eventData.name, eventData.mcp_server_name || state.mcpServerName),
-        action: _qualifyToolName(eventData.tool || eventData.name, eventData.mcp_server_name || state.mcpServerName),
+        tool: eventData.tool || eventData.name || null,
+        action: eventData.tool || eventData.name || null,
         reasoning: eventData.reasoning || '',
         parameters: eventData.arguments || eventData.parameters || {},
         agent: eventData.agent || null,
@@ -287,8 +261,8 @@ function mapOrchestratorEvent(eventType, eventData, responseStream, state) {
 
     case 'agent_tool_result':
       emitSSE(responseStream, 'tool_executed', {
-        tool: _qualifyToolName(eventData.tool || eventData.name, eventData.mcp_server_name || state.mcpServerName),
-        action: _qualifyToolName(eventData.tool || eventData.name, eventData.mcp_server_name || state.mcpServerName),
+        tool: eventData.tool || eventData.name || null,
+        action: eventData.tool || eventData.name || null,
         success: eventData.success !== false,
         status: eventData.success !== false ? 'success' : 'error',
         result: eventData.result || null,
@@ -314,34 +288,6 @@ function mapOrchestratorEvent(eventType, eventData, responseStream, state) {
       const autoSubmitted = !!(eventData.result_for_ui?.auto_submitted
                             || eventData.auto_submitted);
       state.autoSubmitted = autoSubmitted;
-      // Capture the MCP server prefix from the agent's config (propagated via event data)
-      const mcpServerName = eventData.result_for_ui?.mcp_server_name
-                         || eventData.mcp_server_name
-                         || null;
-      state.mcpServerName = mcpServerName;
-      // Extract the actual MCP tool name from tool_trace for UI rendering
-      if (eventData.result_for_ui && Array.isArray(eventData.result_for_ui.tool_trace)) {
-        const trace = eventData.result_for_ui.tool_trace;
-        for (let i = trace.length - 1; i >= 0; i--) {
-          if (trace[i].tool && !trace[i].error) {
-            state.lastToolName = _qualifyToolName(trace[i].tool, mcpServerName);
-            break;
-          }
-        }
-        // Fallback: use first tool if all had errors
-        if (!state.lastToolName && trace.length > 0 && trace[0].tool) {
-          state.lastToolName = _qualifyToolName(trace[0].tool, mcpServerName);
-        }
-      }
-      // When the agent result contains a workflow manifest (from Service2's
-      // 3-phase pipeline), override the tool name so the frontend recognises
-      // this as a workflow result and renders the appropriate card.
-      // Use 'submit_workflow' when auto-submitted, 'plan_workflow' otherwise.
-      const rui = eventData.result_for_ui || {};
-      if (rui.manifest && rui.workflow_id) {
-        const workflowToolName = autoSubmitted ? 'submit_workflow' : 'plan_workflow';
-        state.lastToolName = _qualifyToolName(workflowToolName, mcpServerName);
-      }
       emitSSE(responseStream, 'tool_executed', {
         action: `${eventData.agent || 'agent'}_chat`,
         success: eventData.status !== 'error',
@@ -370,7 +316,6 @@ function mapOrchestratorEvent(eventType, eventData, responseStream, state) {
     case 'synthesis_chunk': {
       const payload = {
         chunk: eventData.chunk || eventData.text || '',
-        tool: state.lastToolName || state.agentsUsed?.[0] || null,
       };
       emitSSE(responseStream, 'final_response', payload);
       state.streamedResponse = (state.streamedResponse || '') + (eventData.chunk || eventData.text || '');
@@ -606,8 +551,6 @@ async function streamFromOrchestrator(orchestratorRequest, responseStream, shoul
     routingOverride: null,
     elapsedMs: 0,
     lastAgentResult: null,
-    lastToolName: null,
-    mcpServerName: null,
     lastResultForUi: null,
     autoSubmitted: false,
     error: null,
@@ -1118,9 +1061,7 @@ async function executeOrchestratorLoop(opts) {
           decision: 'cancelled',
           elapsedMs: ps.elapsedMs || 0,
           lastAgentResult: ps.lastAgentResult || null,
-          lastToolName: ps.lastToolName || null,
           lastResultForUi: ps.lastResultForUi || null,
-          mcpServerName: ps.mcpServerName || null,
           autoSubmitted: ps.autoSubmitted || false,
           error: null,
           plan: ps.plan || null,
@@ -1133,13 +1074,6 @@ async function executeOrchestratorLoop(opts) {
       } else {
 
       sessionLogger.error('Orchestrator streaming failed', { error: err.message });
-
-      // If fallback is enabled, throw so the queue worker can retry with legacy
-      if (config.orchestrator?.fallback_to_legacy) {
-        const fallbackErr = new Error(`Orchestrator failed: ${err.message}`);
-        fallbackErr.shouldFallback = true;
-        throw fallbackErr;
-      }
 
       emitSSE(responseStream, 'error', {
         error: `Failed to reach orchestrator: ${err.message}`,
@@ -1154,9 +1088,7 @@ async function executeOrchestratorLoop(opts) {
         decision: 'error',
         elapsedMs: 0,
         lastAgentResult: null,
-        lastToolName: null,
         lastResultForUi: null,
-        mcpServerName: null,
         autoSubmitted: false,
         streamedResponse: '',
         error: null
@@ -1184,11 +1116,6 @@ async function executeOrchestratorLoop(opts) {
         elapsedMs: 0
       };
     } catch (err) {
-      if (config.orchestrator?.fallback_to_legacy) {
-        const fallbackErr = new Error(`Orchestrator batch failed: ${err.message}`);
-        fallbackErr.shouldFallback = true;
-        throw fallbackErr;
-      }
       state = {
         responseText: 'Sorry — the Copilot backend could not process that request. ' +
           'Please send your message again.',
@@ -1198,9 +1125,7 @@ async function executeOrchestratorLoop(opts) {
         decision: 'error',
         elapsedMs: 0,
         lastAgentResult: null,
-        lastToolName: null,
         lastResultForUi: null,
-        mcpServerName: null,
         autoSubmitted: false,
         streamedResponse: '',
         error: null
@@ -1545,7 +1470,6 @@ async function executeOrchestratorLoop(opts) {
     if (!state.streamedResponse && hasValidResponseText) {
       const payload = {
         chunk: state.responseText,
-        tool: state.lastToolName || state.agentsUsed?.[0] || null,
       };
       if (state.lastResultForUi && state.card) {
         payload.card = state.card;

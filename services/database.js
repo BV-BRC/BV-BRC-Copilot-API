@@ -138,37 +138,6 @@ async function closeConnection() {
     }
 }
 
-/**
- * Delete session from database
- * @param {string} sessionId - The session ID to delete
- * @param {string} userId - The user ID associated with the session
- * @returns {Object} Result of the delete operation
- */
-async function removeBySession(sessionId, userId) {
-    if (!sessionId || !userId) {
-        throw new Error('Both session ID and user ID are required to delete a session.');
-    }
-
-    // Connect to the database
-    const db = await connectToDatabase();
-    const sessionsCollection = db.collection(config.collections.chatSessions);
-
-    // Delete session document
-    const deleteResult = await sessionsCollection.deleteOne({
-        sessionId,
-        userId
-    });
-
-    // Log result of delete operation
-    if (deleteResult.deletedCount === 1) {
-        console.log(`[MongoDB] Session deleted: session_id=${sessionId}, user_id=${userId}`);
-    } else {
-        console.log(`[MongoDB] Session not found or unauthorized: session_id=${sessionId}, user_id=${userId}`);
-    }
-
-    return deleteResult;
-}
-
 // Graceful shutdown on process termination
 process.on('SIGINT', async () => {
     await closeConnection();
@@ -182,9 +151,7 @@ process.on('SIGTERM', async () => {
 
 module.exports = { 
     connectToDatabase, 
-    removeBySession,
     checkConnectionHealth,
     getPoolStats,
     closeConnection,
-    getMongoClient: () => mongoClient
 };

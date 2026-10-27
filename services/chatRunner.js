@@ -217,15 +217,6 @@ async function clearCancelFlag(jobId) {
 /** @type {Map<string, { promise: Promise, abortOrchestrator: Function|null }>} */
 const inFlightTurns = new Map();
 
-/**
- * Get info about an in-flight turn.
- * @param {string} jobId
- * @returns {object|null}
- */
-function getInFlightTurn(jobId) {
-  return inFlightTurns.get(jobId) || null;
-}
-
 // ---------------------------------------------------------------------------
 // Shared SSE runner
 // ---------------------------------------------------------------------------
@@ -640,5 +631,4 @@ module.exports = {
   setCancelFlag,
   isCancelled,
   clearCancelFlag,
-  getInFlightTurn,
 };

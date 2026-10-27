@@ -79,14 +79,6 @@ function findStoredCard(actions, messages) {
 }
 
 /**
- * True when every action appears in the blocked_actions of one stored
- * execution_blocked card in the session's messages.
- */
-function matchesStoredCard(actions, messages) {
-  return findStoredCard(actions, messages) !== null;
-}
-
-/**
  * The answer recorded on a card's question ({answer, at, ...}), or null.
  * One answer per question: a "yes" is final (the jobs ran); a "no" or
  * "other" may still be followed by a revision, never by a replay.
@@ -101,7 +93,6 @@ module.exports = {
   REPLAYABLE_TOOLS,
   MAX_REPLAY_ACTIONS,
   validateReplayActions,
-  matchesStoredCard,
   findStoredCard,
   cardAnswer,
   canonicalJson,

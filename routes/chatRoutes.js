@@ -17,8 +17,6 @@ const {
   isValidExecutionMode,
   normalizeExecutionMode,
   deleteSession,
-  getUserPrompts,
-  saveUserPrompt,
   registerChatSession,
   addWorkflowIdToSession,
   rateConversation,
@@ -744,76 +742,6 @@ router.get('/get-session-messages', requireAuth, requireSessionOwner, async (req
     }
 });
 
-router.get('/get-session-files', requireAuth, requireSessionOwner, async (req, res) => {
-    try {
-        const session_id = req.query.session_id;
-        if (!session_id) {
-            return res.status(400).json({ message: 'session_id is required' });
-        }
-        const resolved = resolveUserId(req, req.query.user_id);
-        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
-        const user_id = resolved.userId;
-
-        const limitParam = parseInt(req.query.limit, 10);
-        const offsetParam = parseInt(req.query.offset, 10);
-        const limit = (!isNaN(limitParam) && limitParam > 0) ? Math.min(limitParam, 100) : 20;
-        const offset = (!isNaN(offsetParam) && offsetParam >= 0) ? offsetParam : 0;
-
-        const session = await getChatSession(session_id);
-        if (session && session.user_id && session.user_id !== user_id) {
-            return res.status(403).json({ message: 'Not authorized to access this session' });
-        }
-
-        const [sessionFiles, totalSize] = await Promise.all([
-            getSessionFilesPaginated(session_id, limit, offset),
-            getSessionStorageSize(session_id)
-        ]);
-
-        const fileGrid = buildGridEnvelope('session_file', {
-            source: 'bvbrc-copilot-session',
-            resultType: 'list_result',
-            selectable: true,
-            multiSelect: true,
-            sortable: true,
-            pagination: {
-                total: sessionFiles.total,
-                limit: sessionFiles.limit,
-                offset: sessionFiles.offset,
-                has_more: sessionFiles.has_more
-            },
-            columns: [
-                { key: 'file_name', label: 'File', sortable: true },
-                { key: 'tool_id', label: 'Tool', sortable: true },
-                { key: 'created_at', label: 'Created', sortable: true },
-                { key: 'size_bytes', label: 'Size (bytes)', sortable: true },
-                { key: 'record_count', label: 'Records', sortable: true },
-                { key: 'data_type', label: 'Type', sortable: true },
-                { key: 'is_error', label: 'Error Output', sortable: true }
-            ],
-            items: sessionFiles.files
-        });
-
-        res.status(200).json({
-            session_id,
-            files: sessionFiles.files,
-            pagination: {
-                total: sessionFiles.total,
-                limit: sessionFiles.limit,
-                offset: sessionFiles.offset,
-                has_more: sessionFiles.has_more
-            },
-            summary: {
-                total_files: sessionFiles.total,
-                total_size_bytes: totalSize
-            },
-            grid: fileGrid
-        });
-    } catch (error) {
-        console.error('Error retrieving session files:', error);
-        res.status(500).json({ message: 'Failed to retrieve session files', error: error.message });
-    }
-});
-
 router.get('/get-session-title', requireAuth, requireSessionOwner, async (req, res) => {
     try {
         const session_id = req.query.session_id;
@@ -926,80 +854,6 @@ router.get('/get-user-workflows', requireAuth, async (req, res) => {
     } catch (error) {
         console.error('Error retrieving user workflows:', error);
         return res.status(500).json({ message: 'Failed to retrieve user workflows', error: error.message });
-    }
-});
-
-router.get('/get-user-workflow-summary', requireAuth, async (req, res) => {
-    try {
-        const resolved = resolveUserId(req, req.query.user_id);
-        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
-        const user_id = resolved.userId;
-
-        const authHeader = req.headers ? req.headers.authorization : '';
-        const workflowBaseUrl = process.env.WORKFLOW_URL || config.workflow_url || 'https://dev-7.bv-brc.org/api/v1';
-
-        let workflows;
-
-        // Primary: use Workflow Engine list-by-user endpoint
-        try {
-            const engineResponse = await axios.get(`${workflowBaseUrl}/workflows`, {
-                params: { owner: user_id, limit: 1000 },
-                headers: {
-                    Accept: 'application/json',
-                    ...(authHeader ? { Authorization: authHeader } : {})
-                },
-                timeout: 15000
-            });
-
-            if (engineResponse.data && Array.isArray(engineResponse.data.workflows)) {
-                workflows = engineResponse.data.workflows;
-            }
-        } catch (engineError) {
-            console.warn(
-                '[get-user-workflow-summary] Workflow Engine list endpoint unavailable, ' +
-                'falling back to session-based lookup:',
-                engineError.message
-            );
-        }
-
-        // Fallback: legacy session-based workflow discovery
-        if (!workflows) {
-            workflows = await getUserWorkflowsWithDetail(user_id, authHeader);
-        }
-
-        const summary = {
-            pending: 0,
-            running: 0,
-            completed: 0,
-            failed: 0
-        };
-
-        workflows.forEach((workflow) => {
-            // Normalize status to match the summary buckets
-            const rawStatus = (workflow.status || '').toLowerCase();
-            let key;
-            if (['planned', 'queued', 'init', 'pending'].includes(rawStatus)) {
-                key = 'pending';
-            } else if (['in-progress', 'running'].includes(rawStatus)) {
-                key = 'running';
-            } else if (['completed', 'complete', 'success', 'succeeded'].includes(rawStatus)) {
-                key = 'completed';
-            } else if (['failed', 'error', 'cancelled', 'canceled'].includes(rawStatus)) {
-                key = 'failed';
-            }
-            if (key && Object.prototype.hasOwnProperty.call(summary, key)) {
-                summary[key] += 1;
-            }
-        });
-
-        return res.status(200).json({
-            user_id,
-            summary,
-            total: workflows.length
-        });
-    } catch (error) {
-        console.error('Error retrieving user workflow summary:', error);
-        return res.status(500).json({ message: 'Failed to retrieve user workflow summary', error: error.message });
     }
 });
 
@@ -1407,33 +1261,6 @@ router.post('/delete-session', requireAuth, requireSessionOwner, async (req, res
 
 // ========== USER PROMPTS MANAGEMENT ==========
 // Saved prompts and templates for users
-
-router.get('/get-user-prompts', requireAuth, async (req, res) => {
-    try {
-        const resolved = resolveUserId(req, req.query.user_id);
-        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
-        const user_id = resolved.userId;
-        const prompts = await getUserPrompts(user_id);
-        res.status(200).json({ prompts });
-    } catch (error) {
-        console.error('Error getting user prompts:', error);
-        res.status(500).json({ message: 'Failed getting user prompts', error: error.message });
-    }
-});
-
-router.post('/save-prompt', requireAuth, async (req, res) => {
-    try {
-        const { name, text } = req.body;
-        const resolved = resolveUserId(req, req.body.user_id);
-        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
-        const user_id = resolved.userId;
-        const updateResult = await saveUserPrompt(user_id, name, text);
-        res.status(200).json({ update_result: updateResult, title: name, content: text });
-    } catch (error) {
-        console.error('Error saving user prompt:', error);
-        res.status(500).json({ message: 'Failed saving user prompt', error: error.message });
-    }
-});
 
 // ========== RATING & FEEDBACK ENDPOINTS ==========
 // User feedback and rating system

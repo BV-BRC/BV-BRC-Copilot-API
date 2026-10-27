@@ -56,30 +56,6 @@ async function getActiveRagDatabases() {
 }
 
 /**
- * Get RAG database configuration
- * @param {string} ragDbName - The RAG database name to look up
- * @returns {Object} RAG database configuration
- * @throws {LLMServiceError} If RAG database is not found
- */
-async function getRagData(ragDbName) {
-  try {
-    const db = await connectToDatabase();
-    const ragData = await db.collection('ragList').findOne({ name: ragDbName });
-
-    if (!ragData) {
-      throw new LLMServiceError(`Invalid RAG database: ${ragDbName}`);
-    }
-
-    return ragData;
-  } catch (error) {
-    if (error instanceof LLMServiceError) {
-      throw error;
-    }
-    throw new LLMServiceError('Failed to get RAG data', error);
-  }
-}
-
-/**
  * Get chat session from database
  * @param {string} sessionId - The session ID to look up
  * @returns {Object|null} Chat session object or null if not found
@@ -125,133 +101,6 @@ async function getSessionMessages(sessionId) {
     return [];
   } catch (error) {
     throw new LLMServiceError('Failed to get session messages', error);
-  }
-}
-
-/**
- * Search stored RAG chunk references from chat session system messages.
- * @param {object} filters - Search filters
- * @param {string} [filters.chunk_id] - Chunk identifier
- * @param {string} [filters.rag_db] - RAG database/config name
- * @param {string} [filters.rag_api_name] - RAG API name metadata
- * @param {string} [filters.doc_id] - Source document identifier
- * @param {string} [filters.source_id] - Source record/file identifier
- * @param {string} [filters.session_id] - Session identifier
- * @param {string} [filters.user_id] - User identifier
- * @param {string} [filters.message_id] - Message identifier
- * @param {number} [filters.limit=50] - Page size
- * @param {number} [filters.offset=0] - Page offset
- * @param {boolean} [filters.include_content=false] - Include chunk text content
- * @returns {object} Paginated chunk references
- */
-async function searchRagChunkReferences(filters = {}) {
-  try {
-    const db = await connectToDatabase();
-    const chatCollection = db.collection('chat_sessions');
-
-    const limit = Number.isFinite(filters.limit) ? Math.min(Math.max(filters.limit, 1), 200) : 50;
-    const offset = Number.isFinite(filters.offset) && filters.offset >= 0 ? filters.offset : 0;
-    const includeContent = filters.include_content === true;
-
-    const sessionMatch = {};
-    if (filters.session_id) sessionMatch.session_id = filters.session_id;
-    if (filters.user_id) sessionMatch.user_id = filters.user_id;
-
-    const pipeline = [];
-    if (Object.keys(sessionMatch).length > 0) {
-      pipeline.push({ $match: sessionMatch });
-    }
-
-    pipeline.push(
-      { $unwind: '$messages' },
-      { $match: { 'messages.role': 'system', 'messages.documents': { $type: 'array' } } },
-      { $unwind: '$messages.documents' },
-      { $match: { 'messages.documents': { $type: 'object' } } },
-      {
-        $project: {
-          _id: 0,
-          session_id: '$session_id',
-          user_id: '$user_id',
-          message_id: '$messages.message_id',
-          message_timestamp: '$messages.timestamp',
-          content: '$messages.documents.content',
-          score: '$messages.documents.score',
-          metadata: { $ifNull: ['$messages.documents.metadata', {}] },
-          chunk_id: {
-            $ifNull: [
-              '$messages.documents.metadata.chunk_id',
-              { $ifNull: ['$messages.documents.metadata.chunkId', '$messages.documents.chunk_id'] }
-            ]
-          },
-          doc_id: {
-            $ifNull: [
-              '$messages.documents.metadata.doc_id',
-              { $ifNull: ['$messages.documents.metadata.document_id', '$messages.documents.doc_id'] }
-            ]
-          },
-          source_id: {
-            $ifNull: [
-              '$messages.documents.metadata.source_id',
-              { $ifNull: ['$messages.documents.metadata.source', '$messages.documents.metadata.record_id'] }
-            ]
-          },
-          rag_db: {
-            $ifNull: [
-              '$messages.documents.metadata.rag_db',
-              '$messages.documents.metadata.config_name'
-            ]
-          },
-          rag_api_name: '$messages.documents.metadata.rag_api_name'
-        }
-      }
-    );
-
-    const resultMatch = {};
-    if (filters.chunk_id) resultMatch.chunk_id = filters.chunk_id;
-    if (filters.rag_db) resultMatch.rag_db = filters.rag_db;
-    if (filters.rag_api_name) resultMatch.rag_api_name = filters.rag_api_name;
-    if (filters.doc_id) resultMatch.doc_id = filters.doc_id;
-    if (filters.source_id) resultMatch.source_id = filters.source_id;
-    if (filters.message_id) resultMatch.message_id = filters.message_id;
-    if (Object.keys(resultMatch).length > 0) {
-      pipeline.push({ $match: resultMatch });
-    }
-
-    const countPipeline = [...pipeline, { $count: 'total' }];
-    const totalResult = await chatCollection.aggregate(countPipeline).toArray();
-    const total = totalResult[0]?.total || 0;
-
-    pipeline.push(
-      { $sort: { message_timestamp: -1 } },
-      { $skip: offset },
-      { $limit: limit }
-    );
-
-    const rows = await chatCollection.aggregate(pipeline).toArray();
-    const items = rows.map((row) => ({
-      session_id: row.session_id || null,
-      user_id: row.user_id || null,
-      message_id: row.message_id || null,
-      message_timestamp: row.message_timestamp || null,
-      chunk_id: row.chunk_id || null,
-      doc_id: row.doc_id || null,
-      source_id: row.source_id || null,
-      rag_db: row.rag_db || null,
-      rag_api_name: row.rag_api_name || null,
-      score: Number.isFinite(row.score) ? row.score : null,
-      ...(includeContent ? { content: row.content || '' } : {}),
-      metadata: row.metadata || {}
-    }));
-
-    return {
-      items,
-      total,
-      limit,
-      offset,
-      has_more: offset + items.length < total
-    };
-  } catch (error) {
-    throw new LLMServiceError('Failed to search RAG chunk references', error);
   }
 }
 
@@ -398,41 +247,6 @@ async function deleteSession(sessionId, userId) {
 }
 
 /**
- * Get user prompts
- * @param {string} userId - The user ID
- * @returns {Array} Array of user prompts
- */
-async function getUserPrompts(userId) {
-  try {
-    const db = await connectToDatabase();
-    const promptsCollection = db.collection('prompts');
-    return await promptsCollection.find({ user_id: userId }).sort({ created_at: -1 }).toArray();
-  } catch (error) {
-    throw new LLMServiceError('Failed to get user prompts', error);
-  }
-}
-
-/**
- * Save a user prompt
- * @param {string} userId - The user ID
- * @param {string} name - The prompt name/title
- * @param {string} text - The prompt text
- * @returns {Object} Update result
- */
-async function saveUserPrompt(userId, name, text) {
-  try {
-    const db = await connectToDatabase();
-    const promptsCollection = db.collection('prompts');
-    return await promptsCollection.updateOne(
-      { user_id: userId },
-      { $push: { saved_prompts: { title: name, text } } }
-    );
-  } catch (error) {
-    throw new LLMServiceError('Failed to save user prompt', error);
-  }
-}
-
-/**
  * Create a new chat session
  * @param {string} sessionId - The session ID
  * @param {string} userId - The user ID
@@ -565,49 +379,6 @@ async function addMessagesToSession(sessionId, messages) {
 }
 
 /**
- * Get or create chat session
- * @param {string} sessionId - The session ID
- * @param {string} userId - The user ID
- * @param {string} title - The session title (default: 'Untitled')
- * @returns {Object} Chat session object
- */
-async function getOrCreateChatSession(sessionId, userId, title = 'Untitled') {
-  try {
-    let chatSession = await getChatSession(sessionId);
-
-    if (!chatSession) {
-      await createChatSession(sessionId, userId, title);
-      chatSession = await getChatSession(sessionId);
-    }
-
-    return chatSession;
-  } catch (error) {
-    throw new LLMServiceError('Failed to get or create chat session', error);
-  }
-}
-
-/**
- * Save or update summary for a session
- * @param {string} sessionId - The session ID
- * @param {string} summary - The summary text
- * @returns {Object} Update result
- */
-async function saveSummary(sessionId, summary) {
-  try {
-    const db = await connectToDatabase();
-    const summaryCollection = db.collection('chatSummaries');
-
-    return await summaryCollection.updateOne(
-      { session_id: sessionId },
-      { $set: { summary, updated_at: new Date() } },
-      { upsert: true }
-    );
-  } catch (error) {
-    throw new LLMServiceError('Failed to save summary', error);
-  }
-}
-
-/**
  * Get summary document for a session
  * @param {string} sessionId - The session ID
  * @returns {Object|null} Summary document or null
@@ -620,33 +391,6 @@ async function getSummaryBySessionId(sessionId) {
     return await summaryCollection.findOne({ session_id: sessionId });
   } catch (error) {
     throw new LLMServiceError('Failed to get summary', error);
-  }
-}
-
-/**
- * Save or update summary document with metadata
- * @param {string} sessionId - The session ID
- * @param {string} userId - The user ID
- * @param {object} summaryDoc - Summary fields to write
- * @returns {Object} Update result
- */
-async function saveSummaryDoc(sessionId, userId, summaryDoc = {}) {
-  try {
-    const db = await connectToDatabase();
-    const summaryCollection = db.collection('chatSummaries');
-    const updateDoc = {
-      ...summaryDoc,
-      session_id: sessionId,
-      user_id: userId,
-      updated_at: new Date()
-    };
-    return await summaryCollection.updateOne(
-      { session_id: sessionId },
-      { $set: updateDoc },
-      { upsert: true }
-    );
-  } catch (error) {
-    throw new LLMServiceError('Failed to save summary document', error);
   }
 }
 
@@ -711,161 +455,6 @@ async function rateMessage(userId, messageId, rating) {
 }
 
 /**
- * Store message embedding in database
- * @param {string} sessionId - The session ID
- * @param {string} messageId - The message ID
- * @param {Array<number>} embedding - The 1D vector embedding (array of numbers)
- * @returns {Object} Insert result
- */
-async function storeMessageEmbedding(sessionId, messageId, embedding) {
-  try {
-    const db = await connectToDatabase();
-    const embeddingsCollection = db.collection('message_embeddings');
-
-    const result = await embeddingsCollection.insertOne({
-      session_id: sessionId,
-      message_id: messageId,
-      embedding,
-      created_at: new Date()
-    });
-
-    return result;
-  } catch (error) {
-    throw new LLMServiceError('Failed to store message embedding', error);
-  }
-}
-
-/**
- * Get all embeddings for a session
- * @param {string} sessionId - The session ID to look up
- * @returns {Array} Array of embedding objects for the session
- */
-async function getEmbeddingsBySessionId(sessionId) {
-  try {
-    const db = await connectToDatabase();
-    const embeddingsCollection = db.collection('message_embeddings');
-
-    const embeddings = await embeddingsCollection
-      .find({ session_id: sessionId })
-      .sort({ created_at: 1 })
-      .toArray();
-
-    return embeddings;
-  } catch (error) {
-    throw new LLMServiceError('Failed to get embeddings by session ID', error);
-  }
-}
-
-/**
- * Get embedding by message ID
- * @param {string} messageId - The message ID to look up
- * @returns {Object|null} Embedding object or null if not found
- */
-async function getEmbeddingByMessageId(messageId) {
-  try {
-    const db = await connectToDatabase();
-    const embeddingsCollection = db.collection('message_embeddings');
-
-    const embedding = await embeddingsCollection.findOne({ message_id: messageId });
-
-    return embedding;
-  } catch (error) {
-    throw new LLMServiceError('Failed to get embedding by message ID', error);
-  }
-}
-
-/**
- * Get database collections commonly used in chat operations
- * @returns {Object} Object containing database and collection references
- */
-async function getChatCollections() {
-  try {
-    const db = await connectToDatabase();
-    return {
-      db,
-      chatCollection: db.collection('chat_sessions'),
-      summaryCollection: db.collection('chatSummaries'),
-      modelCollection: db.collection('modelList'),
-      ragCollection: db.collection('ragList')
-    };
-  } catch (error) {
-    throw new LLMServiceError('Failed to get database collections', error);
-  }
-}
-
-/**
- * Save file metadata to database
- * @param {string} sessionId - The session ID
- * @param {object} fileMetadata - File metadata object
- * @returns {Object} Insert result
- */
-async function saveFileMetadata(sessionId, fileMetadata) {
-  try {
-    const db = await connectToDatabase();
-    const filesCollection = db.collection('session_files');
-
-    const result = await filesCollection.insertOne({
-      session_id: sessionId,
-      ...fileMetadata,
-      created_at: new Date()
-    });
-
-    return result;
-  } catch (error) {
-    throw new LLMServiceError('Failed to save file metadata', error);
-  }
-}
-
-/**
- * Get file metadata by fileId and sessionId
- * @param {string} sessionId - The session ID
- * @param {string} fileId - The file ID
- * @returns {Object|null} File metadata or null if not found
- */
-async function getFileMetadata(sessionId, fileId) {
-  try {
-    const db = await connectToDatabase();
-    const filesCollection = db.collection('session_files');
-
-    const fileMetadata = await filesCollection.findOne({
-      session_id: sessionId,
-      fileId: fileId
-    });
-
-    if (fileMetadata) {
-      // Update last accessed time
-      await filesCollection.updateOne(
-        { _id: fileMetadata._id },
-        { $set: { lastAccessed: new Date() } }
-      );
-    }
-
-    return fileMetadata;
-  } catch (error) {
-    throw new LLMServiceError('Failed to get file metadata', error);
-  }
-}
-
-/**
- * Get all file metadata for a session
- * @param {string} sessionId - The session ID
- * @returns {Array} Array of file metadata objects
- */
-async function getSessionFiles(sessionId) {
-  try {
-    const db = await connectToDatabase();
-    const filesCollection = db.collection('session_files');
-
-    return await filesCollection
-      .find({ session_id: sessionId })
-      .sort({ created_at: -1 })
-      .toArray();
-  } catch (error) {
-    throw new LLMServiceError('Failed to get session files', error);
-  }
-}
-
-/**
  * Convert stored file metadata into a client-safe DTO.
  * Intentionally excludes internal fields like local filesystem paths.
  * @param {object} fileMetadata - Stored file metadata document
@@ -926,28 +515,6 @@ async function getSessionFilesPaginated(sessionId, limit = 20, offset = 0) {
     };
   } catch (error) {
     throw new LLMServiceError('Failed to get paginated session files', error);
-  }
-}
-
-/**
- * Delete file metadata
- * @param {string} sessionId - The session ID
- * @param {string} fileId - The file ID
- * @returns {Object} Delete result
- */
-async function deleteFileMetadata(sessionId, fileId) {
-  try {
-    const db = await connectToDatabase();
-    const filesCollection = db.collection('session_files');
-
-    const result = await filesCollection.deleteOne({
-      session_id: sessionId,
-      fileId: fileId
-    });
-
-    return result;
-  } catch (error) {
-    throw new LLMServiceError('Failed to delete file metadata', error);
   }
 }
 
@@ -1178,10 +745,8 @@ module.exports = {
   getModelData,
   getActiveModels,
   getActiveRagDatabases,
-  getRagData,
   getChatSession,
   getSessionMessages,
-  searchRagChunkReferences,
   getSessionTitle,
   getUserSessions,
   isSessionArchived,
@@ -1192,27 +757,14 @@ module.exports = {
   EXECUTION_MODES,
   DEFAULT_EXECUTION_MODE,
   deleteSession,
-  getUserPrompts,
-  saveUserPrompt,
   createChatSession,
   registerChatSession,
   addWorkflowIdToSession,
   addMessagesToSession,
-  getOrCreateChatSession,
-  saveSummary,
   getSummaryBySessionId,
-  saveSummaryDoc,
   rateConversation,
   rateMessage,
-  storeMessageEmbedding,
-  getEmbeddingsBySessionId,
-  getEmbeddingByMessageId,
-  getChatCollections,
-  saveFileMetadata,
-  getFileMetadata,
-  getSessionFiles,
   getSessionFilesPaginated,
-  deleteFileMetadata,
   getSessionStorageSize,
   getUserWorkflowIds,
   updatePlanInSession,

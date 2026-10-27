@@ -78,19 +78,8 @@ function pushToSession(sessionId, eventType, data) {
   return count;
 }
 
-/**
- * Check whether a session has any active SSE streams.
- * @param {string} sessionId
- * @returns {boolean}
- */
-function hasActiveStreams(sessionId) {
-  const streams = registry.get(sessionId);
-  return !!(streams && streams.size > 0);
-}
-
 module.exports = {
   register,
   unregister,
   pushToSession,
-  hasActiveStreams
 };

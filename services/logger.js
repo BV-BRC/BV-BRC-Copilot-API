@@ -810,77 +810,11 @@ function createLogger(prefix = null, sessionId = null) {
   return new Logger(prefix, sessionId);
 }
 
-/**
- * Create a session-specific log summary
- */
-function createSessionSummary(sessionId) {
-  try {
-    const sessionDir = path.join(LOG_DIR, sessionId);
-    if (!fs.existsSync(sessionDir)) {
-      return null;
-    }
-    
-    const files = fs.readdirSync(sessionDir);
-    const summary = {
-      sessionId,
-      logFiles: [],
-      totalSize: 0,
-      createdAt: null,
-      lastModified: null
-    };
-    
-    files.forEach(file => {
-      const filePath = path.join(sessionDir, file);
-      const stats = fs.statSync(filePath);
-      
-      summary.logFiles.push({
-        name: file,
-        size: stats.size,
-        created: stats.birthtime,
-        modified: stats.mtime
-      });
-      
-      summary.totalSize += stats.size;
-      
-      if (!summary.createdAt || stats.birthtime < summary.createdAt) {
-        summary.createdAt = stats.birthtime;
-      }
-      
-      if (!summary.lastModified || stats.mtime > summary.lastModified) {
-        summary.lastModified = stats.mtime;
-      }
-    });
-    
-    return summary;
-  } catch (error) {
-    console.error('Failed to create session summary:', error);
-    return null;
-  }
-}
-
-/**
- * Get logs for a specific session
- */
-function getSessionLogs(sessionId, filename = 'main.log') {
-  try {
-    const filePath = path.join(LOG_DIR, sessionId, filename);
-    if (fs.existsSync(filePath)) {
-      return fs.readFileSync(filePath, 'utf8');
-    }
-    return null;
-  } catch (error) {
-    console.error('Failed to read session logs:', error);
-    return null;
-  }
-}
-
 // Export
 module.exports = {
   Logger,
   createLogger,
   LOG_LEVELS,
   ensureLogDirectory,
-  createSessionSummary,
-  getSessionLogs
 };
 

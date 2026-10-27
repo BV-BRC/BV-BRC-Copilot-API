@@ -1,4 +1,4 @@
-// Chat-specific prompts and message formatting
+// Chat-specific prompts
 
 module.exports = {
   // Title generation prompt
@@ -7,12 +7,5 @@ module.exports = {
   titleGeneration: 'Write a short title (at most 8 words) for a chat that ' +
                    'starts with the user request below. Name the task or ' +
                    'question being asked, not an answer to it. Only return ' +
-                   'the title, with no quotes or other text.',
-
-  // Message formatting templates
-  formatSystem: 'System: {{content}}',
-  formatUser: 'User: {{content}}',
-  formatAssistant: 'Assistant: {{content}}',
-  formatCurrentQuery: 'Current User Query: {{query}}'
+                   'the title, with no quotes or other text.'
 };
-

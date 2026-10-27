@@ -25,37 +25,6 @@ function writeSseEvent(res, eventType, data) {
 }
 
 /**
- * Send a Server-Sent-Events style error message and close the stream.
- */
-function sendSseError(res, errorMsg) {
-  try {
-    writeSseEvent(res, 'error', { error: errorMsg });
-    res.end();
-  } catch (_) {
-    /* connection might already be closed */
-  }
-}
-
-/**
- * Start a periodic keep-alive comment (": keep-alive") on an SSE response.
- * Returns the interval ID so the caller can clear it later.
- */
-function startKeepAlive(res, intervalMs = 15000) {
-  return setInterval(() => {
-    try {
-      res.write(': keep-alive\n\n');
-      if (typeof res.flush === 'function') res.flush();
-    } catch (_) {
-      /* ignore network errors (connection may be closed) */
-    }
-  }, intervalMs);
-}
-
-function stopKeepAlive(intervalId) {
-  clearInterval(intervalId);
-}
-
-/**
  * Emit SSE event for progress updates and tool execution
  * Helper function to emit SSE events with explicit flushing
  * This ensures events are sent immediately, which is critical when running under pm2
@@ -85,8 +54,5 @@ function emitSSE(responseStream, eventType, data) {
 
 module.exports = {
   writeSseEvent,
-  sendSseError,
-  startKeepAlive,
-  stopKeepAlive,
   emitSSE
 }; 

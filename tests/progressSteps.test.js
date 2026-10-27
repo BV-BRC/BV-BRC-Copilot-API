@@ -17,7 +17,6 @@ jest.mock('../services/logger', () => ({
 }));
 jest.mock('../services/database', () => ({ connectToDatabase: jest.fn().mockResolvedValue({}) }));
 jest.mock('../services/chatService', () => ({}));
-jest.mock('../services/mcp/mcpExecutor', () => ({ executeMcpTool: jest.fn(), isReplayableTool: jest.fn() }));
 jest.mock('../services/dbUtils', () => ({
     getModelData: jest.fn(), addMessagesToSession: jest.fn(), addWorkflowIdToSession: jest.fn(),
     getChatSession: jest.fn(), registerChatSession: jest.fn(), getSessionMessages: jest.fn(),

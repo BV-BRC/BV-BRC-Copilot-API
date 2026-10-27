@@ -36,8 +36,6 @@ jest.mock('../services/dbUtils', () => {
         getUserSessions: jest.fn(),
         updateSessionTitle: jest.fn(),
         deleteSession: jest.fn(),
-        getUserPrompts: jest.fn(),
-        saveUserPrompt: jest.fn(),
         addMessagesToSession: jest.fn(),
         addWorkflowIdToSession: jest.fn(),
         rateConversation: jest.fn(),
@@ -45,14 +43,8 @@ jest.mock('../services/dbUtils', () => {
         getSessionFilesPaginated: jest.fn(),
         getSessionStorageSize: jest.fn(),
         getUserWorkflowIds: jest.fn(),
-        searchRagChunkReferences: jest.fn(),
     };
 });
-
-jest.mock('../services/mcp/mcpExecutor', () => ({
-    executeMcpTool: jest.fn(),
-    isReplayableTool: jest.fn(),
-}));
 
 jest.mock('../services/logger', () => ({
     createLogger: () => ({

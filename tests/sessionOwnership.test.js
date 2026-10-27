@@ -41,8 +41,6 @@ jest.mock('../services/dbUtils', () => {
         getUserSessions: jest.fn(),
         updateSessionTitle: jest.fn().mockResolvedValue({ matchedCount: 1 }),
         deleteSession: jest.fn().mockResolvedValue({ deletedCount: 1 }),
-        getUserPrompts: jest.fn(),
-        saveUserPrompt: jest.fn(),
         addMessagesToSession: jest.fn(),
         addWorkflowIdToSession: jest.fn(),
         rateConversation: jest.fn(),
@@ -50,7 +48,6 @@ jest.mock('../services/dbUtils', () => {
         getSessionFilesPaginated: jest.fn(),
         getSessionStorageSize: jest.fn(),
         getUserWorkflowIds: jest.fn(),
-        searchRagChunkReferences: jest.fn(),
     };
 });
 
@@ -61,11 +58,6 @@ jest.mock('../services/database', () => ({
             find: () => ({ sort: () => ({ toArray: mockWatchFind }) }),
         }),
     }),
-}));
-
-jest.mock('../services/mcp/mcpExecutor', () => ({
-    executeMcpTool: jest.fn(),
-    isReplayableTool: jest.fn(),
 }));
 
 jest.mock('../services/logger', () => ({
@@ -275,7 +267,6 @@ describe('requireSessionOwner on session routes', () => {
         ['POST', '/delete-session', {}],
         ['POST', '/rate-conversation', { rating: 5 }],
         ['GET', '/get-session-messages?session_id=s-alice', null],
-        ['GET', '/get-session-files?session_id=s-alice', null],
     ])('%s %s is 403 for another user', async (method, path, body) => {
         const payload = body ? { ...body, session_id: 's-alice' } : null;
         const r = await request(method, `${BASE}${path}`, payload, BOB);

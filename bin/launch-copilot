@@ -2,10 +2,14 @@
 //var debug = require('debug')('p3-web');
 var app = require('../index');
 var conf = require('../config.json');
-const { discoverTools } = require('../services/mcp/toolDiscovery');
 const { connectToDatabase } = require('../services/database');
 
-const useOrchestrator = conf.orchestrator?.enabled === true;
+// The Python orchestrator is the only chat backend (the legacy MCP agent loop
+// is gone), so a config without it is an error, not a silent fallback.
+if (conf.orchestrator?.enabled !== true || !conf.orchestrator.url) {
+  console.error('[Startup] config.json needs orchestrator.enabled: true and orchestrator.url');
+  process.exit(1);
+}
 
 app.set('port', conf.http_port || 7032);
 
@@ -23,36 +27,19 @@ async function initializeServer() {
     console.warn('[Startup] Continuing without MongoDB - database features will be unavailable');
   }
   
-  // Initialize MCP tools (skip when orchestrator handles agent communication)
-  if (useOrchestrator) {
-    console.log('[Startup] Orchestrator enabled — skipping legacy MCP tool discovery');
-    console.log(`[Startup] Orchestrator URL: ${conf.orchestrator.url}`);
-    console.log(`[Startup] Fallback to legacy: ${conf.orchestrator.fallback_to_legacy}`);
+  console.log(`[Startup] Orchestrator URL: ${conf.orchestrator.url}`);
 
-    // Optional: check orchestrator health at startup
-    try {
-      const { checkOrchestratorHealth } = require('../services/orchestratorClient');
-      const health = await checkOrchestratorHealth();
-      if (health.healthy) {
-        console.log(`[Startup] Orchestrator is healthy (${health.agents?.healthy || 0}/${health.agents?.total || 0} agents)`);
-      } else {
-        console.warn(`[Startup] Orchestrator is not healthy: ${health.error || health.status}`);
-        if (conf.orchestrator.fallback_to_legacy) {
-          console.warn('[Startup] Will fall back to legacy agent loop on failures');
-        }
-      }
-    } catch (err) {
-      console.warn(`[Startup] Could not reach orchestrator: ${err.message}`);
+  // Optional: check orchestrator health at startup
+  try {
+    const { checkOrchestratorHealth } = require('../services/orchestratorClient');
+    const health = await checkOrchestratorHealth();
+    if (health.healthy) {
+      console.log(`[Startup] Orchestrator is healthy (${health.agents?.healthy || 0}/${health.agents?.total || 0} agents)`);
+    } else {
+      console.warn(`[Startup] Orchestrator is not healthy: ${health.error || health.status}`);
     }
-  } else {
-    console.log('[Startup] Initializing MCP tool discovery...');
-    try {
-      await discoverTools();
-      console.log('[Startup] MCP tools discovered successfully');
-    } catch (error) {
-      console.error('[Startup] Failed to discover MCP tools:', error.message);
-      console.warn('[Startup] Continuing without MCP tools - agent features will be limited');
-    }
+  } catch (err) {
+    console.warn(`[Startup] Could not reach orchestrator: ${err.message}`);
   }
   
   // Start the server
