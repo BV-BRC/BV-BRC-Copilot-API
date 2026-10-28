@@ -11,6 +11,13 @@ if (conf.orchestrator?.enabled !== true || !conf.orchestrator.url) {
   process.exit(1);
 }
 
+// The job monitor polls GoWe for every submitted job; it must poll the same
+// GoWe the orchestrator submits to (agents.yaml gowe_url / GOWE_URL).
+if (conf.workflow_monitor?.enabled !== false && !conf.workflow_monitor?.gowe_url) {
+  console.error('[Startup] config.json needs workflow_monitor.gowe_url (or workflow_monitor.enabled: false)');
+  process.exit(1);
+}
+
 app.set('port', conf.http_port || 7032);
 
 // Initialize server components on startup

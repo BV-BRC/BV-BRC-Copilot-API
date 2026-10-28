@@ -30,7 +30,9 @@ const logger = createLogger('WorkflowMonitor');
 const monitorConfig = config.workflow_monitor || {};
 const ENABLED = monitorConfig.enabled !== false;
 const POLL_INTERVAL_MS = monitorConfig.poll_interval_ms || 60000;
-const GOWE_URL = (monitorConfig.gowe_url || 'http://140.221.78.67:12009').replace(/\/+$/, '');
+// No default: bin/launch-copilot refuses to start with the monitor on and no gowe_url,
+// so a deployment never polls another instance's GoWe.
+const GOWE_URL = (monitorConfig.gowe_url || '').replace(/\/+$/, '');
 const GOWE_TIMEOUT_MS = monitorConfig.gowe_timeout_ms || 30000;
 const WORKER_CONCURRENCY = monitorConfig.worker_concurrency || 1;
 const MAX_WATCH_AGE_HOURS = monitorConfig.max_watch_age_hours || 72;

@@ -1,0 +1,17 @@
+{
+  "_comment": "MongoDB for the gateway. Copy to mongodb_config.json (gitignored), next to config.json. Use the production database and a user with access to it only.",
+  "mongoDBUrl": "mongodb://<user>:<password>@<host>:<port>/<database>?authSource=<database>",
+  "database": "<database>",
+  "connectionOptions": {
+    "directConnection": true,
+    "maxPoolSize": 50,
+    "minPoolSize": 10,
+    "maxIdleTimeMS": 30000,
+    "serverSelectionTimeoutMS": 5000,
+    "connectTimeoutMS": 10000,
+    "socketTimeoutMS": 45000,
+    "retryWrites": true,
+    "retryReads": true,
+    "compressors": ["zlib"]
+  }
+}
