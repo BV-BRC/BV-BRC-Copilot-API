@@ -1,6 +1,7 @@
 {
   "_comment": "Gateway config for alpha production (elm). Copy to config.json (gitignored). Only keys the code reads are listed; see current_plans/production_move_checklist.md in the Agents workspace.",
-  "http_port": 12008,
+  "http_port": 7132,
+  "deployment": "alpha",
   "signingSubjectURL": "https://user.patricbrc.org/public_key",
   "orchestrator": {
     "enabled": true,

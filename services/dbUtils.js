@@ -1,23 +1,34 @@
 const { connectToDatabase } = require('./database');
 const { LLMServiceError } = require('./llmServices');
 const { formatSize } = require('./fileUtils');
+const { deploymentName, listModels, defaultModel } = require('./modelSelection');
 
 /**
  * Get model data from the database
+ *
+ * Only a row this deployment lists (services/modelSelection.js) is used, the
+ * lowest priority first when several share the name. A name it does not list
+ * (a page opened before the list changed, an inactive or another
+ * deployment's row) falls back to this deployment's default model.
  * @param {string} model - The model name to look up
  * @returns {Object} Model data object
- * @throws {LLMServiceError} If model is not found
+ * @throws {LLMServiceError} If neither the model nor a default is found
  */
 async function getModelData(model) {
   try {
     const db = await connectToDatabase();
-    const modelData = await db.collection('modelList').findOne({ model });
-
-    if (!modelData) {
+    const deployment = deploymentName();
+    const rows = await db.collection('modelList').find({ model }).toArray();
+    const listed = listModels(rows, deployment);
+    if (listed.length) {
+      return listed[0];
+    }
+    const fallback = defaultModel(await getActiveModels('chat'));
+    if (!fallback) {
       throw new LLMServiceError(`Invalid model: ${model}`);
     }
-
-    return modelData;
+    console.warn(`[models] "${model}" is not listed for deployment ${deployment || '(none)'}; using the default "${fallback.model}"`);
+    return fallback;
   } catch (error) {
     if (error instanceof LLMServiceError) {
       throw error;
@@ -27,15 +38,16 @@ async function getModelData(model) {
 }
 
 /**
- * Get all active models of a specific type
+ * The models of one type this deployment lists, by priority, with
+ * is_default set for this deployment (services/modelSelection.js).
  * @param {string} modelType - The model type to filter by (e.g., 'chat')
- * @returns {Array} Array of active model objects
+ * @returns {Array} Array of model objects
  */
 async function getActiveModels(modelType = 'chat') {
   try {
     const db = await connectToDatabase();
-    const modelCollection = db.collection('modelList');
-    return await modelCollection.find({ active: true, model_type: modelType }).sort({ priority: 1 }).toArray();
+    const rows = await db.collection('modelList').find({ model_type: modelType }).toArray();
+    return listModels(rows, deploymentName());
   } catch (error) {
     throw new LLMServiceError('Failed to get active models', error);
   }
