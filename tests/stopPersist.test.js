@@ -91,6 +91,55 @@ test('Stop before any text saves a note, not an empty bubble', async () => {
     expect(msg.content).toBe('_Stopped before a response was ready._');
 });
 
+// Real axios, when its signal is aborted mid-stream, emits 'error' on the
+// response stream synchronously, inside controller.abort()
+// (axios/lib/adapters/http.js). Before the fix that error settled the
+// turn first and a Stop was saved as "the backend stopped responding".
+function axiosLikeStream(body) {
+    return (url, data, config) => {
+        config.signal.addEventListener('abort', () => {
+            const err = new Error('canceled');
+            err.code = 'ERR_CANCELED';
+            body.emit('error', err);
+            body.destroy();
+        });
+        return Promise.resolve({ data: body });
+    };
+}
+
+test('Stop mid-stream with real axios abort behaviour is saved as stopped', async () => {
+    const body = new PassThrough();
+    mockPost.mockImplementation(axiosLikeStream(body));
+    let sent = false;
+    const msg = await runTurn({
+        shouldCancel: () => {
+            if (!sent) {
+                body.write(sseFrame('synthesis_chunk', { chunk: 'RASTtk starts by calling genes' }));
+                sent = true;
+                return false;
+            }
+            return true;
+        },
+    });
+    expect(msg.content).toMatch(/^RASTtk starts by calling genes/);
+    expect(msg.content).toMatch(/_Stopped\._$/);
+    expect(msg.content).not.toMatch(/stopped responding/);
+});
+
+test('Stop before any text with real axios abort behaviour saves the stop note', async () => {
+    mockPost.mockImplementation(axiosLikeStream(new PassThrough()));
+    const msg = await runTurn({ shouldCancel: () => true });
+    expect(msg.content).toBe('_Stopped before a response was ready._');
+});
+
+test('A stream error with no Stop is still a backend failure', async () => {
+    const body = new PassThrough();
+    mockPost.mockResolvedValue({ data: body });
+    setTimeout(() => body.emit('error', new Error('socket hang up')), 50);
+    const msg = await runTurn({ shouldCancel: () => false });
+    expect(msg.content).toMatch(/stopped responding before it finished/);
+});
+
 test('A dropped orchestrator connection is explained in plain language', async () => {
     mockPost.mockRejectedValue(new Error('socket hang up'));
     const msg = await runTurn({ shouldCancel: () => false });

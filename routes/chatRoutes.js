@@ -543,7 +543,8 @@ router.post('/job/:jobId/abort', requireAuth, async (req, res) => {
 
         // Set the Redis cancel flag. Any gateway instance can call this
         // route — the flag is checked by the in-request runner's
-        // shouldCancel poll and by the orchestrator's abort logic.
+        // shouldCancel poll, which then aborts the orchestrator request
+        // (the orchestrator itself never reads the flag).
         await setCancelFlag(jobId);
         if (sessionId) {
             await releaseSessionTurnForJob(sessionId, jobId);

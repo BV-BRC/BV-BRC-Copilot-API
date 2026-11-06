@@ -582,15 +582,24 @@ async function streamFromOrchestrator(orchestratorRequest, responseStream, shoul
     // Two stacked intervals (chatRunner Redis poll + this one) at 1s each
     // caused a 2s worst-case delay where fast queries completed before
     // cancel fired.  200ms reduces worst-case to ~0.4s.
+    //
+    // Settle with the cancel error BEFORE aborting: when axios is aborted
+    // mid-stream it emits 'error' on the response stream synchronously,
+    // inside controller.abort() (axios/lib/adapters/http.js), and that plain
+    // "canceled" error used to settle the turn first, so a Stop was saved as
+    // "the backend stopped responding".  `abortedByUs` covers any other path
+    // an error from our own abort could take.
+    let abortedByUs = false;
     const cancelInterval = setInterval(() => {
       if (shouldCancel && shouldCancel()) {
-        controller.abort();
         clearInterval(cancelInterval);
         const cancelErr = new Error('Job cancelled by user');
         cancelErr.isCancelled = true;
         // Attach accumulated state so partial text can be persisted
         cancelErr.partialState = state;
         finish(cancelErr);
+        abortedByUs = true;
+        controller.abort();
       }
     }, 200);
 
@@ -688,14 +697,15 @@ async function streamFromOrchestrator(orchestratorRequest, responseStream, shoul
 
       stream.on('error', (err) => {
         clearInterval(cancelInterval);
+        if (abortedByUs) return;  // our own Stop; already settled as cancelled
         logger.error('Orchestrator SSE stream error', { error: err.message });
         finish(err);
       });
 
     }).catch((err) => {
       clearInterval(cancelInterval);
-      if (err.isCancelled) {
-        finish(err);
+      if (err.isCancelled || abortedByUs) {
+        finish(err);  // no-op when the Stop already settled the turn
       } else {
         logger.error('Failed to connect to orchestrator', {
           url,
