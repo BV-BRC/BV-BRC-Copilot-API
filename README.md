@@ -5,7 +5,7 @@ orchestrator. It is a Node.js / Express service that:
 
 - checks the user's BV-BRC token and that the chat session is theirs,
 - sends each chat turn to the Python orchestrator
-  ([bvbrc-agents](https://github.com/cucinellclark/bvbrc-agents)) and streams
+  ([BV-BRC-Agents](https://github.com/BV-BRC/BV-BRC-Agents)) and streams
   the answer back to the browser as server-sent events (SSE),
 - stores sessions and messages in MongoDB,
 - watches submitted GoWe jobs and adds a message to the chat when one finishes.
