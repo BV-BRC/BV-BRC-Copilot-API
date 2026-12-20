@@ -1,0 +1,34 @@
+{
+  "_comment": "Gateway config for alpha production (elm). Copy to config.json (gitignored). Only keys the code reads are listed; see current_plans/production_move_checklist.md in the Agents workspace.",
+  "http_port": 7132,
+  "deployment": "alpha",
+  "signingSubjectURL": "https://user.patricbrc.org/public_key",
+  "orchestrator": {
+    "enabled": true,
+    "url": "http://127.0.0.1:9100",
+    "timeout_ms": 600000
+  },
+  "redis": {
+    "host": "127.0.0.1",
+    "port": 6379,
+    "db": 11,
+    "password": ""
+  },
+  "admission": {
+    "max_chats": 8,
+    "wait_ms": 300000,
+    "slot_ttl_seconds": 600,
+    "max_waiting_chats": 32
+  },
+  "workflow_monitor": {
+    "enabled": true,
+    "poll_interval_ms": 60000,
+    "gowe_url": "http://127.0.0.1:7000",
+    "gowe_timeout_ms": 30000,
+    "worker_concurrency": 1,
+    "max_watch_age_hours": 72
+  },
+  "agent": {
+    "max_iterations": 1000
+  }
+}

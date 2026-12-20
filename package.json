@@ -4,7 +4,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "jest"
   },
   "keywords": [],
   "author": "",
@@ -12,13 +13,15 @@
   "dependencies": {
     "axios": "^1.7.7",
     "bull": "^4.16.5",
-    "chromadb": "^1.9.4",
     "cors": "^2.8.5",
     "express": "^4.21.1",
     "mongodb": "^6.10.0",
     "node-fetch": "^2.7.0",
     "openai": "^4.68.3",
-    "p3-user": "git+https://github.com/PATRIC3/p3_user.git#c0fee2a0ac833fa78401266d705f8c5a6b80e4f3",
+    "p3-user": "github:PATRIC3/p3_user#6e6f73124f075ae0e58d6525347a0b66b0393f70",
     "pm2": "^5.4.2"
+  },
+  "devDependencies": {
+    "jest": "^30.4.2"
   }
 }

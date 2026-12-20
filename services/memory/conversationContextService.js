@@ -1,5 +1,16 @@
 const config = require('../../config.json');
-const mcpConfig = require('../mcp/config.json');
+
+// Tool results that keep a legacy message (one with agent_trace, written by
+// the pre-orchestrator agent loop) out of the recent context. Moved here from
+// the retired services/mcp/config.json; nothing writes agent_trace any more.
+const EXCLUDE_FROM_CONTEXT = {
+  unconditional: ['list_jobs'],
+  conditional: {
+    workspace_browse_tool: { result_types: ['list_result', 'search_result'] },
+    list_genome_groups: { result_types: ['search_result'] },
+    list_feature_groups: { result_types: ['search_result'] }
+  }
+};
 const { getChatSession, getSummaryBySessionId } = require('../dbUtils');
 const { createLogger } = require('../logger');
 
@@ -38,7 +49,7 @@ function normalizeContent(content) {
 function shouldExcludeByToolResult(traceEntry) {
   if (!traceEntry || !traceEntry.action) return false;
   
-  const excludeConfig = mcpConfig.global_settings?.exclude_from_context || {};
+  const excludeConfig = EXCLUDE_FROM_CONTEXT;
   const unconditional = excludeConfig.unconditional || [];
   const conditional = excludeConfig.conditional || {};
   
@@ -130,6 +141,20 @@ function selectRecentMessages(messages, maxTokens) {
     
     const content = normalizeContent(msg.content);
     const msgTokens = estimateTokens(content) + 10;
+    if (usedTokens + msgTokens > maxTokens && selected.length === 0) {
+      // The newest message alone is over budget (a long table or report).
+      // Dropping it here used to send the agent NO prior context at all;
+      // keep its start and end instead, which is where follow-ups point.
+      const maxChars = Math.max(0, (maxTokens - 10) * 4);
+      const head = Math.floor(maxChars * 0.6);
+      const tail = maxChars - head;
+      selected.push({
+        role: msg.role,
+        content: `${content.slice(0, head)}\n…[middle omitted]…\n${content.slice(-tail)}`
+      });
+      logger.debug('Newest message over the recent-message budget; clipped', { maxTokens });
+      break;
+    }
     if (usedTokens + msgTokens > maxTokens) {
       logger.debug('Token limit reached when selecting recent messages', {
         usedTokens,

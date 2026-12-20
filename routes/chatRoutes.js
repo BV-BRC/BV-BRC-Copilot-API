@@ -5,7 +5,7 @@ const axios = require('axios');
 const { v4: uuidv4 } = require('uuid');
 const { connectToDatabase } = require('../services/database');
 const ChatService = require('../services/chatService');
-const AgentOrchestrator = require('../services/agentOrchestrator');
+// agentOrchestrator.js deleted — chat runs in-request via chatRunner.js
 const {
   getModelData,
   getChatSession,
@@ -13,9 +13,10 @@ const {
   getSessionTitle,
   getUserSessions,
   updateSessionTitle,
+  setSessionExecutionMode,
+  isValidExecutionMode,
+  normalizeExecutionMode,
   deleteSession,
-  getUserPrompts,
-  saveUserPrompt,
   registerChatSession,
   addWorkflowIdToSession,
   rateConversation,
@@ -23,17 +24,25 @@ const {
   getSessionFilesPaginated,
   getSessionStorageSize,
   getUserWorkflowIds,
-  searchRagChunkReferences
+  getSessionIdForActiveJob,
+  markExecutionCardAnswered
 } = require('../services/dbUtils');
-const authenticate = require('../middleware/auth');
+const { requireAuth, resolveUserId } = require('../middleware/auth');
+const { requireSessionOwner, canAccessSession } = require('../middleware/sessionOwnership');
 const promptManager = require('../prompts');
 const { createLogger } = require('../services/logger');
-const { addAgentJob, getJobStatus, getQueueStats, registerStreamCallback, abortJob } = require('../services/queueService');
-const { addRagJob, getRagJobStatus, getRagQueueStats, registerRagStreamCallback, abortRagJob } = require('../services/ragQueueService');
+// queueService.js — only import what's still needed (abort route uses setCancelFlag from chatRunner instead)
+// ragQueueService.js deleted — RAG routes removed
 const { writeSseEvent } = require('../services/sseUtils');
-const { executeMcpTool, isReplayableTool } = require('../services/mcp/mcpExecutor');
+const { runChatTurn, setCancelFlag, releaseSessionTurnForJob, stopSessionTurn } = require('../services/chatRunner');
+const { validateReplayActions, findStoredCard, cardAnswer } = require('../services/replayActions');
 const config = require('../config.json');
 const router = express.Router();
+
+// D4 Phase 3: plan steps run in Plan mode too.  The 409 PLAN_MODE guard
+// (requireExecuteMode) that used to sit on the four plan-step entry points
+// is gone: execution mode flows to the delegated agent as on any turn, so a
+// gated step stops at its Yes / No / Other question instead.
 
 function parseBooleanFlag(value, defaultValue = false) {
     if (value === undefined || value === null) return defaultValue;
@@ -46,26 +55,7 @@ function parseBooleanFlag(value, defaultValue = false) {
     return defaultValue;
 }
 
-function parseRagRequestPayload(body = {}) {
-    const query = typeof body.query === 'string' ? body.query.trim() : '';
-    const model = typeof body.model === 'string' ? body.model.trim() : '';
-    const user_id = typeof body.user_id === 'string' ? body.user_id.trim() : body.user_id;
-    const session_id = typeof body.session_id === 'string' ? body.session_id.trim() : body.session_id;
-    const rag_db = body.rag_db || body.database_name || body.db_name;
-    const parsedNumDocs = Number.parseInt(body.num_docs, 10);
-    const num_docs = Number.isInteger(parsedNumDocs) && parsedNumDocs > 0 ? parsedNumDocs : null;
-    const save_chat = parseBooleanFlag(body.save_chat, true);
-
-    return {
-        query,
-        model,
-        user_id,
-        session_id,
-        rag_db,
-        num_docs,
-        save_chat
-    };
-}
+// parseRagRequestPayload removed — RAG routes deleted
 
 function buildGridEnvelope(entityType, opts = {}) {
     return {
@@ -167,63 +157,8 @@ async function getUserWorkflowsWithDetail(userId, authHeader) {
     return workflows;
 }
 
-// ========== MAIN CHAT ROUTES ==========
-router.post('/copilot', authenticate, async (req, res) => {
-    const logger = createLogger('CopilotRoute', req.body.session_id);
-
-    try {
-        logger.info('Copilot request received', {
-            user_id: req.body.user_id,
-            model: req.body.model,
-            stream: req.body.stream,
-            has_rag: !!req.body.rag_db
-        });
-
-        if (req.body.stream === true) {
-            // -------- Streaming (SSE) path --------
-            logger.debug('Using streaming response');
-            res.set({
-                // Headers required for proper SSE behaviour and to disable proxy buffering
-                'Content-Type': 'text/event-stream; charset=utf-8',
-                'Cache-Control': 'no-cache',
-                'Connection': 'keep-alive',
-                'X-Accel-Buffering': 'no' // Prevent Nginx (and similar) from buffering the stream
-            });
-            // Immediately flush the headers so the client is aware it's an SSE stream
-            if (typeof res.flushHeaders === 'function') {
-                res.flushHeaders();
-            }
-
-            await ChatService.handleCopilotStreamRequest(req.body, res);
-            // The stream handler is responsible for ending the response
-            return;
-        }
-
-        // -------- Standard JSON path --------
-        logger.debug('Using standard JSON response');
-        const { query, model, session_id, user_id, system_prompt, save_chat = true, include_history = true, rag_db = null, num_docs = null, image = null, enhanced_prompt = null } = req.body;
-        const response = await ChatService.handleCopilotRequest({ query, model, session_id, user_id, system_prompt, save_chat, include_history, rag_db, num_docs, image, enhanced_prompt });
-
-        logger.info('Copilot request completed successfully');
-        res.status(200).json(response);
-    } catch (error) {
-        logger.error('Copilot request failed', {
-            error: error.message,
-            stack: error.stack
-        });
-
-        // If this was a streaming request, send error over SSE, else JSON
-        if (req.body.stream === true) {
-            writeSseEvent(res, 'error', { message: 'Internal server error', error: error.message });
-            res.end();
-        } else {
-            res.status(500).json({ message: 'Internal server error', error });
-        }
-    }
-});
-
 // ========== AGENT COPILOT ROUTE (QUEUED WITH STREAMING) ==========
-router.post('/copilot-agent', authenticate, async (req, res) => {
+router.post('/copilot-agent', requireAuth, requireSessionOwner, async (req, res) => {
     const logger = createLogger('AgentRoute', req.body.session_id);
 
     try {
@@ -231,32 +166,253 @@ router.post('/copilot-agent', authenticate, async (req, res) => {
             query,
             model,
             session_id,
-            user_id,
             system_prompt = '',
             save_chat = true,
             include_history = true,
-            auth_token = null,
             stream = true,  // Default to streaming
             workspace_items = null,
             selected_jobs = null,
             selected_workflows = null,
-            images = null
+            images = null,
+            image_attachments = null,
+            files = null,
+            pdfs = null,
+            execution_mode = null,
+            execute_once = false,
+            target_agent = null,
+            replay_actions = null,
+            prepared_actions = null,
+            workflow_context = null
         } = req.body;
 
-        // Validate required fields
-        if (!query || !model || !user_id) {
-            logger.warn('Missing required fields', {
-                has_query: !!query,
-                has_model: !!model,
-                has_user_id: !!user_id
-            });
-            return res.status(400).json({
-                message: 'Missing required fields',
-                required: ['query', 'model', 'user_id']
+        // Validate and resolve user identity from the authenticated token
+        const resolved = resolveUserId(req, req.body.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
+
+        // Use the token from the validated Authorization header, not from the request body
+        const auth_token = req.authToken || null;
+
+        // Execution-mode write-through: the toggle persists via
+        // /update-session-execution-mode, but a toggle-then-send can race
+        // that request, so the send carries the mode too.  Persist it before
+        // the turn; the orchestrator loop then reads it from the session.
+        if (execution_mode !== null && execution_mode !== undefined) {
+            if (!isValidExecutionMode(execution_mode)) {
+                return res.status(400).json({ message: `Invalid execution_mode: ${execution_mode}` });
+            }
+            if (session_id && save_chat) {
+                try {
+                    await registerChatSession(session_id, user_id);
+                    await setSessionExecutionMode(session_id, user_id, execution_mode);
+                } catch (err) {
+                    logger.warn('Failed to persist execution_mode before turn', { error: err.message });
+                }
+            }
+        }
+
+        // "Yes" on the confirmation question (execute_once + replay_actions):
+        // the card sends back the refused calls so the service agent can run
+        // them verbatim.  "Other" (prepared_actions, no execute_once): the
+        // same set goes back to the service agent to be revised under the
+        // plan gate; nothing is submitted.  Either way only actions that
+        // match a card stored in this session are forwarded, and a question
+        // takes one answer: a card already answered "yes" is refused.
+        if (replay_actions != null && prepared_actions != null) {
+            return res.status(400).json({ message: 'replay_actions and prepared_actions are exclusive' });
+        }
+        let validatedReplayActions = null;
+        let validatedPreparedActions = null;
+        let effectiveTargetAgent = target_agent;
+        // The plan step a question belongs to, read from the STORED card --
+        // never from the request -- so a reply cannot claim another step.
+        let storedPlanContext = null;
+        const isReplay = replay_actions !== null && replay_actions !== undefined;
+        const isRevision = prepared_actions !== null && prepared_actions !== undefined;
+        if (isReplay || isRevision) {
+            if (isReplay && execute_once !== true) {
+                return res.status(400).json({ message: 'replay_actions requires execute_once' });
+            }
+            if (isRevision && execute_once === true) {
+                return res.status(400).json({ message: 'prepared_actions cannot be combined with execute_once' });
+            }
+            const checked = validateReplayActions(isReplay ? replay_actions : prepared_actions);
+            if (checked.error) {
+                return res.status(400).json({ message: checked.error });
+            }
+            if (session_id && save_chat) {
+                const session = await getChatSession(session_id);
+                const cardMessage = findStoredCard(checked.actions, session && session.messages);
+                if (!cardMessage) {
+                    logger.warn('actions do not match a stored execution_blocked card', { session_id, revision: isRevision });
+                    return res.status(409).json({
+                        code: 'REPLAY_NOT_FOUND',
+                        message: 'That prepared job is no longer in this chat. Ask the assistant to prepare it again.'
+                    });
+                }
+                const answered = cardAnswer(cardMessage);
+                if (answered && (answered.answer === 'yes' || isReplay)) {
+                    logger.warn('execution question already answered', { session_id, answer: answered.answer, revision: isRevision });
+                    return res.status(409).json({
+                        code: 'REPLAY_ALREADY_RUN',
+                        message: answered.answer === 'yes'
+                            ? 'Those jobs were already submitted from this question. Check the Jobs list, or ask the assistant to prepare them again.'
+                            : 'That question was already answered. Ask the assistant to prepare the jobs again.'
+                    });
+                }
+                const payload = cardMessage.card && cardMessage.card.card_payload;
+                if (payload && payload.plan_context && payload.plan_context.plan_id) {
+                    storedPlanContext = payload.plan_context;
+                }
+                // Record the answer before the turn runs, so a second click
+                // during the turn is refused too.
+                await markExecutionCardAnswered(session_id, cardMessage.message_id, isReplay
+                    ? { answer: 'yes', count: checked.actions.length }
+                    : { answer: 'other', text: String(query || '').slice(0, 500) });
+            }
+            if (isReplay) {
+                validatedReplayActions = checked.actions;
+            } else {
+                validatedPreparedActions = checked.actions;
+            }
+            // The card pins the agent that was blocked, which can be data or
+            // planning; only the service agent knows how to replay or revise.
+            effectiveTargetAgent = 'service';
+        }
+
+        // Validate attached files (10 MB cap, null-byte rejection)
+        let validatedFiles = null;
+        if (Array.isArray(files) && files.length > 0) {
+            const maxFiles = 3;
+            const maxFileSize = 10 * 1024 * 1024; // 10 MB
+            validatedFiles = files.slice(0, maxFiles).filter(f => {
+                if (!f || typeof f.content !== 'string') return false;
+                const byteLen = Buffer.byteLength(f.content, 'utf8');
+                if (byteLen > maxFileSize) {
+                    logger.warn(`File "${f.name}" exceeds 10 MB limit (${byteLen} bytes), skipping`);
+                    return false;
+                }
+                if (f.content.indexOf('\0') !== -1) {
+                    logger.warn(`File "${f.name}" contains null bytes (binary), skipping`);
+                    return false;
+                }
+                return true;
+            }).map(f => ({
+                name: f.name || 'unnamed_file',
+                content: f.content,
+                mime_type: f.mime_type || 'text/plain',
+                size: f.size || Buffer.byteLength(f.content, 'utf8')
+            }));
+            if (validatedFiles.length === 0) validatedFiles = null;
+        }
+
+        // Validate attached PDFs
+        let validatedPdfs = null;
+        if (Array.isArray(pdfs) && pdfs.length > 0) {
+            const maxPdfDecodedSize = 10 * 1024 * 1024; // 10 MB decoded
+            validatedPdfs = pdfs.filter(p => {
+                if (!p || typeof p.content !== 'string') return false;
+                // Strip data URI prefix if present
+                let raw = p.content;
+                if (raw.startsWith('data:')) {
+                    const commaIdx = raw.indexOf(',');
+                    if (commaIdx !== -1) raw = raw.substring(commaIdx + 1);
+                }
+                // Estimate decoded size: base64 is ~4/3 of original
+                const estimatedBytes = Math.ceil(raw.length * 3 / 4);
+                if (estimatedBytes > maxPdfDecodedSize) {
+                    logger.warn(`PDF "${p.name}" exceeds 10 MB limit (${estimatedBytes} bytes), skipping`);
+                    return false;
+                }
+                // Verify %PDF- magic bytes in the first few decoded bytes
+                try {
+                    const head = Buffer.from(raw.substring(0, 20), 'base64');
+                    if (!head.toString('ascii', 0, 5).startsWith('%PDF-')) {
+                        logger.warn(`PDF "${p.name}" does not have PDF magic bytes, skipping`);
+                        return false;
+                    }
+                } catch (e) {
+                    logger.warn(`PDF "${p.name}" failed base64 decode check, skipping`);
+                    return false;
+                }
+                return true;
+            }).map(p => ({
+                name: p.name || 'document.pdf',
+                content: p.content,
+                mime_type: 'application/pdf',
+                size: p.size || 0
+            }));
+            if (validatedPdfs.length === 0) validatedPdfs = null;
+        }
+
+        // Enforce combined attachment cap: images + files + pdfs <= 3.
+        // Trim PDFs first, then files, then images — images are usually the
+        // page screenshot, which is the most useful context to keep. Each
+        // step recomputes its slots from the already-trimmed others, so the
+        // total always lands at or under the cap.
+        // The browser enforces 3 slots in CopilotInput.js; this is the
+        // server-side backstop for direct API calls.
+        const MAX_TOTAL_ATTACHMENTS = 3;
+        const countOf = (arr) => (Array.isArray(arr) ? arr.length : 0);
+        let validatedImages = images;
+
+        const totalAttachments = countOf(validatedImages)
+            + countOf(validatedFiles)
+            + countOf(validatedPdfs);
+        if (totalAttachments > MAX_TOTAL_ATTACHMENTS) {
+            logger.warn(`Total attachments (${totalAttachments}) exceed cap of ${MAX_TOTAL_ATTACHMENTS}, trimming`);
+
+            // 1. PDFs are dropped first.
+            const pdfSlots = Math.max(0, MAX_TOTAL_ATTACHMENTS - countOf(validatedImages) - countOf(validatedFiles));
+            if (countOf(validatedPdfs) > pdfSlots) {
+                validatedPdfs = pdfSlots > 0 ? validatedPdfs.slice(0, pdfSlots) : null;
+            }
+
+            // 2. Then text files.
+            const fileSlots = Math.max(0, MAX_TOTAL_ATTACHMENTS - countOf(validatedImages) - countOf(validatedPdfs));
+            if (countOf(validatedFiles) > fileSlots) {
+                validatedFiles = fileSlots > 0 ? validatedFiles.slice(0, fileSlots) : null;
+            }
+
+            // 3. Then images, which have the highest retention priority.
+            const imageSlots = Math.max(0, MAX_TOTAL_ATTACHMENTS - countOf(validatedFiles) - countOf(validatedPdfs));
+            if (countOf(validatedImages) > imageSlots) {
+                validatedImages = imageSlots > 0 ? validatedImages.slice(0, imageSlots) : null;
+            }
+
+            logger.warn('Attachments trimmed to cap', {
+                images: countOf(validatedImages),
+                files: countOf(validatedFiles),
+                pdfs: countOf(validatedPdfs),
             });
         }
 
-        const max_iterations = config.agent?.max_iterations || 3;
+        // Keep image_attachments index-aligned with the (possibly trimmed)
+        // images — orchestratorClient reads metaArray[i] per image.
+        let validatedImageAttachments = image_attachments;
+        if (Array.isArray(validatedImageAttachments)
+            && validatedImageAttachments.length > countOf(validatedImages)) {
+            const keep = countOf(validatedImages);
+            validatedImageAttachments = keep > 0 ? validatedImageAttachments.slice(0, keep) : null;
+        }
+
+        // Validate required fields
+        if (!query || !model) {
+            logger.warn('Missing required fields', {
+                has_query: !!query,
+                has_model: !!model
+            });
+            return res.status(400).json({
+                message: 'Missing required fields',
+                required: ['query', 'model']
+            });
+        }
+
+        // Treat 0 (or negative) as unlimited.
+        const configuredMaxIterations = config.agent?.max_iterations;
+        const max_iterations = (typeof configuredMaxIterations === 'number' && configuredMaxIterations <= 0)
+            ? Number.POSITIVE_INFINITY
+            : (configuredMaxIterations || 3);
 
         logger.info('Agent request received', {
             query_preview: query.substring(0, 100),
@@ -272,8 +428,12 @@ router.post('/copilot-agent', authenticate, async (req, res) => {
             selected_jobs_count: Array.isArray(selected_jobs) ? selected_jobs.length : 0,
             has_selected_workflows: !!selected_workflows,
             selected_workflows_count: Array.isArray(selected_workflows) ? selected_workflows.length : 0,
-            has_images: Array.isArray(images) && images.length > 0,
-            images_count: Array.isArray(images) ? images.length : 0
+            has_images: countOf(validatedImages) > 0,
+            images_count: countOf(validatedImages),
+            has_files: countOf(validatedFiles) > 0,
+            files_count: countOf(validatedFiles),
+            has_pdfs: countOf(validatedPdfs) > 0,
+            pdfs_count: countOf(validatedPdfs)
         });
 
         // Log workspace items if present
@@ -288,91 +448,15 @@ router.post('/copilot-agent', authenticate, async (req, res) => {
             });
         }
 
-        console.log('[ROUTE DEBUG] Stream parameter value:', stream, 'type:', typeof stream);
-
         if (stream) {
-            // ========== STREAMING PATH ==========
-            console.log('[ROUTE DEBUG] Entering streaming path');
-            logger.debug('Using streaming response with queue');
+            // ========== STREAMING PATH (in-request, no Bull) ==========
+            logger.info('Running chat turn in-request', { session_id, user_id });
 
-            // Set SSE headers
-            res.set({
-                'Content-Type': 'text/event-stream; charset=utf-8',
-                'Cache-Control': 'no-cache, no-transform',
-                'Connection': 'keep-alive',
-                'X-Accel-Buffering': 'no'
-            });
-
-            // Flush headers immediately
-            if (typeof res.flushHeaders === 'function') {
-                res.flushHeaders();
-            }
-
-            console.log('[ROUTE DEBUG] SSE headers set and flushed');
-
-            // Track if connection is still open
-            let contentChunkCount = 0;
-            let callbackInvocations = 0;
-            let heartbeatInterval = null;
-            console.log('[ROUTE DEBUG] Initial state - res.writableEnded:', res.writableEnded, 'res.destroyed:', res.destroyed);
-
-            // Handle client disconnect (for cleanup only)
-            req.on('close', () => {
-                console.log('[ROUTE DEBUG] req.on(close) fired. Content chunks sent:', contentChunkCount, 'callback invocations:', callbackInvocations);
-                logger.info('Client disconnected from stream', { session_id });
-                if (heartbeatInterval) {
-                    clearInterval(heartbeatInterval);
-                    heartbeatInterval = null;
-                }
-                // Job continues in background, result saved to DB
-            });
-
-            // Create streaming callback
-            const streamCallback = (eventType, data) => {
-                callbackInvocations++;
-
-                // Only check response object state, not req events (which can be unreliable for SSE)
-                if (res.writableEnded || res.destroyed) {
-                    // Only log non-content events to reduce noise
-                    if (eventType !== 'final_response' && eventType !== 'content') {
-                        console.log('[ROUTE DEBUG] Response ended or destroyed, skipping write for event:', eventType);
-                    }
-                    return; // Connection closed, stop trying to write
-                }
-
-                try {
-                    // Write SSE event
-                    if (eventType === 'final_response' || eventType === 'content') {
-                        contentChunkCount++;
-                    } else {
-                        console.log('[ROUTE DEBUG] Writing SSE event to response:', eventType);
-                    }
-                    writeSseEvent(res, eventType, data);
-
-                    // Close stream on terminal events
-                    if (eventType === 'done' || eventType === 'error' || eventType === 'cancelled') {
-                        console.log('[ROUTE DEBUG] Stream ending. Total content chunks sent:', contentChunkCount);
-                        res.end();
-                    }
-                } catch (error) {
-                    logger.error('Failed to write to stream', {
-                        error: error.message,
-                        eventType
-                    });
-                    // Stream will be closed naturally, no need to track state
-                }
-            };
-
-            // Send initial connection confirmation
-            res.write(': connected\n\n');
-            if (typeof res.flush === 'function') {
-                res.flush();
-            }
-            console.log('[ROUTE DEBUG] Initial connection confirmation sent');
-
-            // Add job to queue with streaming callback
-            console.log('[ROUTE DEBUG] About to add job to queue');
-            const job = await addAgentJob({
+            // runChatTurn sets up SSE headers, heartbeat, and calls
+            // executeOrchestratorLoop directly. Session switch closes
+            // the SSE stream but does NOT cancel the turn. Only
+            // POST /job/:id/abort sets the Redis cancel flag.
+            await runChatTurn(req, res, {
                 query,
                 model,
                 session_id,
@@ -385,72 +469,27 @@ router.post('/copilot-agent', authenticate, async (req, res) => {
                 workspace_items,
                 selected_jobs,
                 selected_workflows,
-                images
-            }, {
-                streamCallback
+                images: validatedImages,
+                image_attachments: validatedImageAttachments,
+                files: validatedFiles,
+                pdfs: validatedPdfs,
+                // Only consulted for ephemeral (save_chat:false) turns,
+                // which have no session document to read the mode from.
+                execution_mode,
+                // One-shot execute ("allow once"): this turn runs in execute
+                // mode; the stored session mode is not changed.
+                execute_once: execute_once === true,
+                target_agent: effectiveTargetAgent,
+                replay_actions: validatedReplayActions,
+                prepared_actions: validatedPreparedActions,
+                plan_context: storedPlanContext,
+                workflow_context,
             });
-
-            console.log('[ROUTE DEBUG] Job added to queue, jobId:', job.id);
-            logger.info('Streaming job queued', {
-                jobId: job.id,
-                session_id,
-                user_id
-            });
-
-            // Set up heartbeat to keep connection alive
-            heartbeatInterval = setInterval(() => {
-                if (res.writableEnded || res.destroyed) {
-                    clearInterval(heartbeatInterval);
-                    return;
-                }
-
-                try {
-                    res.write(': heartbeat\n\n');
-                    if (typeof res.flush === 'function') {
-                        res.flush();
-                    }
-                } catch (error) {
-                    console.log('[ROUTE DEBUG] Heartbeat write failed:', error.message);
-                    clearInterval(heartbeatInterval);
-                }
-            }, 15000); // Every 15 seconds
-
-            // Note: Don't call res.end() here - stream stays open
-            // The streamCallback will call res.end() when job completes
 
         } else {
-            // ========== NON-STREAMING PATH (ORIGINAL) ==========
-            console.log('[ROUTE DEBUG] Entering NON-streaming path (stream is false or undefined)');
-            logger.debug('Using non-streaming response with queue');
-
-            const job = await addAgentJob({
-                query,
-                model,
-                session_id,
-                user_id,
-                system_prompt,
-                save_chat,
-                include_history,
-                max_iterations,
-                auth_token,
-                workspace_items,
-                selected_jobs,
-                selected_workflows,
-                images
-            });
-
-            logger.info('Agent job queued successfully', {
-                jobId: job.id,
-                session_id,
-                user_id
-            });
-
-            res.status(202).json({
-                message: 'Agent job queued successfully',
-                job_id: job.id,
-                session_id: session_id,
-                status_endpoint: `/copilot-api/chatbrc/job/${job.id}/status`,
-                poll_interval_ms: config.agent?.job_poll_interval || 1000
+            // Non-streaming path removed — all chat runs in-request via SSE.
+            res.status(400).json({
+                error: 'Non-streaming mode is no longer supported. Use stream=true.'
             });
         }
 
@@ -482,847 +521,101 @@ router.post('/copilot-agent', authenticate, async (req, res) => {
     }
 });
 
-router.post('/mcp/replay-tool-call', authenticate, async (req, res) => {
-    const logger = createLogger('McpReplayRoute', req.body && req.body.session_id);
-    try {
-        const authHeader = req.headers.authorization || '';
-        if (!authHeader) {
-            return res.status(401).json({
-                message: 'Missing Authorization header'
-            });
-        }
-
-        const toolCall = req.body && typeof req.body.tool_call === 'object' ? req.body.tool_call : {};
-        const toolId = req.body.tool_id || toolCall.tool || toolCall.tool_id;
-        const parameters = req.body.parameters || req.body.arguments_executed || toolCall.arguments_executed || toolCall.arguments || {};
-        const replayPageSize = req.body.page_size || config.global_settings?.replay_data_page_size_default;
-        const sessionId = req.body.session_id || null;
-        const userId = req.user || req.body.user_id || null;
-
-        if (!toolId || typeof toolId !== 'string') {
-            return res.status(400).json({
-                message: 'tool_id (or tool_call.tool) is required'
-            });
-        }
-        if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) {
-            return res.status(400).json({
-                message: 'parameters (or tool_call.arguments_executed) must be an object'
-            });
-        }
-        if (replayPageSize !== undefined) {
-            const parsedPageSize = Number.parseInt(replayPageSize, 10);
-            if (!Number.isFinite(parsedPageSize) || parsedPageSize <= 0) {
-                return res.status(400).json({
-                    message: 'page_size must be a positive integer'
-                });
-            }
-        }
-
-        if (!isReplayableTool(toolId)) {
-            return res.status(403).json({
-                message: `Tool is not replayable: ${toolId}`,
-                tool_id: toolId
-            });
-        }
-
-        const executionContext = {
-            session_id: sessionId,
-            user_id: userId,
-            auth_token: authHeader,
-            authToken: authHeader,
-            replay_page_size: replayPageSize
-        };
-
-        logger.info('Replaying MCP tool call', {
-            tool_id: toolId,
-            session_id: sessionId,
-            user_id: userId,
-            parameter_keys: Object.keys(parameters || {})
-        });
-
-        const result = await executeMcpTool(
-            toolId,
-            parameters,
-            authHeader,
-            executionContext,
-            logger
-        );
-
-        const normalizedCall = (result && result.call && typeof result.call === 'object')
-            ? result.call
-            : {
-                tool: toolId,
-                arguments_executed: parameters,
-                replayable: isReplayableTool(toolId)
-            };
-
-        return res.status(200).json({
-            message: 'Tool replay executed successfully',
-            tool_id: toolId,
-            call: normalizedCall,
-            result
-        });
-    } catch (error) {
-        logger.error('Tool replay failed', {
-            error: error.message,
-            stack: error.stack
-        });
-        return res.status(500).json({
-            message: 'Tool replay failed',
-            error: error.message
-        });
-    }
-});
-
-// ========== JOB STATUS ROUTE ==========
-router.get('/job/:jobId/status', authenticate, async (req, res) => {
-    const logger = createLogger('JobStatus');
-
-    try {
-        const { jobId } = req.params;
-
-        logger.info('Job status request', { jobId });
-
-        const jobStatus = await getJobStatus(jobId);
-
-        if (!jobStatus.found) {
-            logger.warn('Job not found', { jobId });
-            return res.status(404).json({
-                message: 'Job not found',
-                job_id: jobId
-            });
-        }
-
-        logger.info('Job status retrieved', {
-            jobId,
-            status: jobStatus.status,
-            progress: jobStatus.progress?.percentage || 0
-        });
-
-        res.status(200).json(jobStatus);
-
-    } catch (error) {
-        logger.error('Failed to get job status', {
-            error: error.message,
-            jobId: req.params.jobId
-        });
-
-        res.status(500).json({
-            message: 'Failed to retrieve job status',
-            error: error.message
-        });
-    }
-});
-
-// ========== QUEUE STATS ROUTE (for monitoring) ==========
-router.get('/queue/stats', authenticate, async (req, res) => {
-    const logger = createLogger('QueueStats');
-
-    try {
-        logger.info('Queue stats request');
-
-        const stats = await getQueueStats();
-
-        res.status(200).json({
-            message: 'Queue statistics',
-            timestamp: new Date().toISOString(),
-            stats
-        });
-
-    } catch (error) {
-        logger.error('Failed to get queue stats', {
-            error: error.message
-        });
-
-        res.status(500).json({
-            message: 'Failed to retrieve queue statistics',
-            error: error.message
-        });
-    }
-});
+// GET /job/:jobId/status — removed (Bull queue status polling, dead code)
+// GET /queue/stats — removed (Bull queue monitoring, dead code)
 
 // ========== JOB ABORT ROUTE ==========
-router.post('/job/:jobId/abort', authenticate, async (req, res) => {
+router.post('/job/:jobId/abort', requireAuth, async (req, res) => {
     const logger = createLogger('JobAbort');
 
     try {
         const { jobId } = req.params;
 
-        logger.info('Job abort request', { jobId });
+        logger.info('Job abort (Stop) request', { jobId });
 
-        const result = await abortJob(jobId);
-
-        if (!result.found) {
-            return res.status(404).json({
-                message: 'Job not found',
-                job_id: jobId
-            });
+        // Only the owner of the turn may stop it. A job that is not (or no
+        // longer) a session's active turn has nothing to protect: setting a
+        // cancel flag for it is a no-op.
+        const sessionId = await getSessionIdForActiveJob(jobId);
+        if (sessionId && !(await canAccessSession(sessionId, req.user))) {
+            return res.status(403).json({ message: 'Not authorized to stop this job' });
         }
 
-        if (!result.success) {
-            return res.status(409).json({
-                message: result.message,
-                job_id: jobId,
-                previous_state: result.previousState,
-                note: result.note
-            });
+        // Set the Redis cancel flag. Any gateway instance can call this
+        // route — the flag is checked by the in-request runner's
+        // shouldCancel poll, which then aborts the orchestrator request
+        // (the orchestrator itself never reads the flag).
+        await setCancelFlag(jobId);
+        if (sessionId) {
+            await releaseSessionTurnForJob(sessionId, jobId);
         }
-
-        if (result.accepted) {
-            return res.status(202).json({
-                message: result.message,
-                job_id: jobId,
-                previous_state: result.previousState,
-                note: result.note
-            });
-        }
-
-        return res.status(200).json({
-            message: result.message,
-            job_id: jobId,
-            previous_state: result.previousState
-        });
-    } catch (error) {
-        logger.error('Failed to abort job', {
-            error: error.message,
-            jobId: req.params.jobId
-        });
-
-        return res.status(500).json({
-            message: 'Failed to abort job',
-            error: error.message
-        });
-    }
-});
-
-// ========== STREAM RECONNECTION ENDPOINT ==========
-router.get('/job/:jobId/stream', authenticate, async (req, res) => {
-    const logger = createLogger('JobStream');
-    const { jobId } = req.params;
-
-    try {
-        logger.info('Stream reconnection requested', { jobId });
-
-        // Set SSE headers
-        res.set({
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache, no-transform',
-            'Connection': 'keep-alive',
-            'X-Accel-Buffering': 'no'
-        });
-
-        res.flushHeaders();
-        res.write(': connected\n\n');
-        if (typeof res.flush === 'function') {
-            res.flush();
-        }
-
-        // Get job status
-        const jobStatus = await getJobStatus(jobId);
-
-        if (!jobStatus.found) {
-            writeSseEvent(res, 'error', { message: 'Job not found' });
-            res.end();
-            return;
-        }
-
-        // Check job state
-        const state = jobStatus.status;
-
-        if (state === 'completed') {
-            // Job already done
-            logger.info('Job already completed', { jobId });
-
-            writeSseEvent(res, 'started', {
-                job_id: jobId,
-                message: 'Job already completed'
-            });
-
-            writeSseEvent(res, 'done', {
-                job_id: jobId,
-                session_id: jobStatus.data.session_id,
-                message: 'Fetch result from /get-session-messages',
-                iterations: 0,
-                tools_used: [],
-                duration_seconds: 0
-            });
-
-            res.end();
-            return;
-        }
-
-        if (state === 'failed') {
-            // Job failed
-            writeSseEvent(res, 'error', {
-                job_id: jobId,
-                error: jobStatus.error?.message || 'Job failed'
-            });
-            res.end();
-            return;
-        }
-
-        // Job is waiting or active, attach new stream callback
-        logger.info('Attaching new stream to active/waiting job', { jobId, state });
-
-        const streamCallback = (eventType, data) => {
-            // Only check response object state, not req events
-            if (res.writableEnded || res.destroyed) return;
-
-            try {
-                writeSseEvent(res, eventType, data);
-
-                if (eventType === 'done' || eventType === 'error' || eventType === 'cancelled') {
-                    res.end();
-                }
-            } catch (error) {
-                logger.error('Stream write failed', { error: error.message });
-            }
-        };
-
-        // Register the new callback
-        registerStreamCallback(jobId, streamCallback);
-
-        // Send current status
-        writeSseEvent(res, state === 'active' ? 'started' : 'queued', {
-            job_id: jobId,
-            status: state,
-            progress: jobStatus.progress,
-            message: state === 'active' ? 'Processing' : 'Waiting in queue',
-            session_id: jobStatus.data.session_id
-        });
-
-        // Heartbeat
-        let heartbeatInterval = setInterval(() => {
-            if (res.writableEnded || res.destroyed) {
-                clearInterval(heartbeatInterval);
-                return;
-            }
-            try {
-                res.write(': heartbeat\n\n');
-                if (typeof res.flush === 'function') {
-                    res.flush();
-                }
-            } catch (error) {
-                clearInterval(heartbeatInterval);
-            }
-        }, 15000);
-
-        req.on('close', () => {
-            clearInterval(heartbeatInterval);
-            logger.info('Stream reconnection closed', { jobId });
-        });
-
-    } catch (error) {
-        logger.error('Stream reconnection failed', {
-            jobId,
-            error: error.message
-        });
-
-        try {
-            writeSseEvent(res, 'error', {
-                message: 'Stream reconnection failed',
-                error: error.message
-            });
-            res.end();
-        } catch (e) {
-            // Connection already closed
-        }
-    }
-});
-
-// ========== RAG QUEUE ROUTES ==========
-router.get('/rag/job/:jobId/status', authenticate, async (req, res) => {
-    const logger = createLogger('RagJobStatus');
-    try {
-        const { jobId } = req.params;
-        const jobStatus = await getRagJobStatus(jobId);
-
-        if (!jobStatus.found) {
-            return res.status(404).json({
-                message: 'RAG job not found',
-                job_id: jobId
-            });
-        }
-
-        return res.status(200).json(jobStatus);
-    } catch (error) {
-        logger.error('Failed to get RAG job status', {
-            error: error.message,
-            jobId: req.params.jobId
-        });
-        return res.status(500).json({
-            message: 'Failed to retrieve RAG job status',
-            error: error.message
-        });
-    }
-});
-
-router.get('/rag/queue/stats', authenticate, async (req, res) => {
-    const logger = createLogger('RagQueueStats');
-    try {
-        const stats = await getRagQueueStats();
-        return res.status(200).json({
-            message: 'RAG queue statistics',
-            timestamp: new Date().toISOString(),
-            stats
-        });
-    } catch (error) {
-        logger.error('Failed to get RAG queue stats', { error: error.message });
-        return res.status(500).json({
-            message: 'Failed to retrieve RAG queue statistics',
-            error: error.message
-        });
-    }
-});
-
-router.post('/rag/job/:jobId/abort', authenticate, async (req, res) => {
-    const logger = createLogger('RagJobAbort');
-    try {
-        const { jobId } = req.params;
-        const result = await abortRagJob(jobId);
-
-        if (!result.found) {
-            return res.status(404).json({
-                message: 'RAG job not found',
-                job_id: jobId
-            });
-        }
-        if (!result.success) {
-            return res.status(409).json({
-                message: result.message,
-                job_id: jobId,
-                previous_state: result.previousState
-            });
-        }
-        return res.status(200).json({
-            message: result.message,
-            job_id: jobId,
-            previous_state: result.previousState
-        });
-    } catch (error) {
-        logger.error('Failed to abort RAG job', {
-            error: error.message,
-            jobId: req.params.jobId
-        });
-        return res.status(500).json({
-            message: 'Failed to abort RAG job',
-            error: error.message
-        });
-    }
-});
-
-router.get('/rag/job/:jobId/stream', authenticate, async (req, res) => {
-    const logger = createLogger('RagJobStream');
-    const { jobId } = req.params;
-
-    try {
-        res.set({
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache, no-transform',
-            'Connection': 'keep-alive',
-            'X-Accel-Buffering': 'no'
-        });
-        res.flushHeaders();
-        res.write(': connected\n\n');
-        if (typeof res.flush === 'function') {
-            res.flush();
-        }
-
-        const jobStatus = await getRagJobStatus(jobId);
-        if (!jobStatus.found) {
-            writeSseEvent(res, 'error', { message: 'RAG job not found' });
-            res.end();
-            return;
-        }
-
-        const state = jobStatus.status;
-        if (state === 'completed') {
-            writeSseEvent(res, 'final_response', {
-                job_id: jobId,
-                response: jobStatus.result?.response || null
-            });
-            writeSseEvent(res, 'done', {
-                job_id: jobId,
-                session_id: jobStatus.data?.session_id || null
-            });
-            res.end();
-            return;
-        }
-        if (state === 'failed' || state === 'cancelled') {
-            writeSseEvent(res, 'error', {
-                job_id: jobId,
-                error: jobStatus.error?.message || `RAG job ${state}`
-            });
-            res.end();
-            return;
-        }
-
-        const streamCallback = (eventType, data) => {
-            if (res.writableEnded || res.destroyed) return;
-            try {
-                writeSseEvent(res, eventType, data);
-                if (eventType === 'done' || eventType === 'error' || eventType === 'cancelled') {
-                    res.end();
-                }
-            } catch (streamError) {
-                logger.error('RAG stream write failed', { error: streamError.message });
-            }
-        };
-
-        registerRagStreamCallback(jobId, streamCallback);
-        writeSseEvent(res, state === 'active' ? 'started' : 'queued', {
-            job_id: jobId,
-            status: state,
-            progress: jobStatus.progress,
-            message: state === 'active' ? 'Processing' : 'Waiting in queue',
-            session_id: jobStatus.data?.session_id || null
-        });
-
-        let heartbeatInterval = setInterval(() => {
-            if (res.writableEnded || res.destroyed) {
-                clearInterval(heartbeatInterval);
-                return;
-            }
-            try {
-                res.write(': heartbeat\n\n');
-                if (typeof res.flush === 'function') {
-                    res.flush();
-                }
-            } catch (_error) {
-                clearInterval(heartbeatInterval);
-            }
-        }, 15000);
-
-        req.on('close', () => {
-            clearInterval(heartbeatInterval);
-        });
-    } catch (error) {
-        logger.error('RAG stream reconnection failed', {
-            jobId,
-            error: error.message
-        });
-        try {
-            writeSseEvent(res, 'error', {
-                message: 'RAG stream reconnection failed',
-                error: error.message
-            });
-            res.end();
-        } catch (_e) {
-            // Connection already closed
-        }
-    }
-});
-
-router.post('/chat', authenticate, async (req, res) => {
-    const logger = createLogger('ChatRoute', req.body.session_id);
-
-    try {
-        logger.info('Chat request received', {
-            user_id: req.body.user_id,
-            model: req.body.model
-        });
-
-        const { query, model, session_id, user_id, system_prompt, save_chat = true } = req.body;
-        const response = await ChatService.handleChatRequest({
-            query,
-            model,
-            session_id,
-            user_id,
-            system_prompt,
-            save_chat
-        });
-
-        logger.info('Chat request completed successfully');
-        res.status(200).json(response);
-    } catch (error) {
-        logger.error('Chat request failed', {
-            error: error.message,
-            stack: error.stack
-        });
-        res.status(500).json({ message: 'Internal server error', error });
-    }
-});
-
-router.post('/chat-only', authenticate, async (req, res) => {
-    try {
-        const { query, model, system_prompt } = req.body;
-        if (!query || !model) {
-            return res.status(400).json({ message: 'query and model are required' });
-        }
-
-        const response_json = await ChatService.handleChatQuery({ query, model, system_prompt });
-        res.status(200).json({ message: 'success', response:response_json });
-    } catch (error) {
-        console.error('Error:', error);
-        res.status(500).json({ message: 'Internal server error', error });
-    }
-});
-
-// ========== STREAMING CHAT ENDPOINTS ==========
-// Real-time streaming chat functionality
-
-router.post('/setup-copilot-stream', authenticate, async (req, res) => {
-    try {
-        const setupData = await ChatService.setupCopilotStream(req.body);
-        res.status(200).json({ 
-            message: 'success', 
-            setup_data: setupData 
-        });
-    } catch (error) {
-        console.error('Error:', error);
-        res.status(500).json({ message: 'Internal server error', error });
-    }
-});
-
-router.post('/copilot-stream', authenticate, async (req, res) => {
-    try {
-        // -------- Streaming (SSE) path --------
-        res.set({
-            // Headers required for proper SSE behaviour and to disable proxy buffering
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache',
-            'Connection': 'keep-alive',
-            'X-Accel-Buffering': 'no' // Prevent Nginx (and similar) from buffering the stream
-        });
-        // Immediately flush the headers so the client is aware it's an SSE stream
-        if (typeof res.flushHeaders === 'function') {
-            res.flushHeaders();
-        }
-
-        const { stream_id } = req.body;
-        if (!stream_id) {
-            res.write(`event: error\ndata: ${JSON.stringify({ message: 'stream_id is required' })}\n\n`);
-            res.end();
-            return;
-        }
-
-        const setupData = await streamStore.get(stream_id);
-        if (!setupData) {
-            res.write(`event: error\ndata: ${JSON.stringify({ message: 'Invalid or expired stream_id' })}\n\n`);
-            res.end();
-            return;
-        }
-
-        await ChatService.handleCopilotStreamRequest(setupData, res);
-        // The stream handler is responsible for ending the response and removing from store
-    } catch (error) {
-        console.error('Error:', error);
-        res.write(`event: error\ndata: ${JSON.stringify({ message: 'Internal server error', error: error.message })}\n\n`);
-        res.end();
-    }
-});
-
-// ========== RAG (RETRIEVAL AUGMENTED GENERATION) ENDPOINTS ==========
-// Document retrieval and enhanced chat with external knowledge
-
-router.post('/rag', authenticate, async (req, res) => {
-    const logger = createLogger('RagRoute', req.body.session_id);
-
-    try {
-        const {
-            query,
-            model,
-            user_id,
-            session_id,
-            rag_db,
-            num_docs,
-            save_chat
-        } = parseRagRequestPayload(req.body);
-
-        if (!query || !model || !user_id || !rag_db) {
-            return res.status(400).json({
-                message: 'Missing required fields',
-                required: ['query', 'model', 'user_id', 'rag_db'],
-                accepted_rag_db_fields: ['rag_db', 'database_name', 'db_name']
-            });
-        }
-
-        logger.info('RAG request received', {
-            user_id,
-            model,
-            session_id,
-            rag_db,
-            num_docs
-        });
-
-        const job = await addRagJob({
-            query,
-            rag_db,
-            num_docs,
-            user_id,
-            model,
-            session_id,
-            save_chat
-        });
-
-        logger.info('RAG job queued successfully', {
-            job_id: job.id,
-            session_id,
-            rag_db
-        });
 
         return res.status(202).json({
-            message: 'RAG job queued successfully',
-            job_id: job.id,
-            session_id,
-            status_endpoint: `/copilot-api/chatbrc/rag/job/${job.id}/status`,
-            stream_endpoint: `/copilot-api/chatbrc/rag/job/${job.id}/stream`,
-            poll_interval_ms: config.agent?.job_poll_interval || 1000
+            message: 'Stop requested',
+            job_id: jobId,
+            note: 'Cancel flag set; turn will stop at next checkpoint',
         });
     } catch (error) {
-        logger.error('RAG request failed', {
+        logger.error('Failed to set cancel flag', {
             error: error.message,
-            stack: error.stack
+            jobId: req.params.jobId
         });
-        res.status(500).json({ message: 'Internal server error', error: error.message });
+
+        return res.status(500).json({
+            message: 'Failed to request stop',
+            error: error.message
+        });
     }
 });
 
-router.post('/rag/stream', authenticate, async (req, res) => {
-    const logger = createLogger('RagStreamRoute', req.body.session_id);
-
+// ========== STOP BY SESSION ==========
+// Stop pressed before the `started` event: the browser has no job id yet, so
+// /job/:id/abort cannot be called and the turn used to run to completion.
+// The session's turn lock is taken before the stream opens, so it names the
+// turn from the first moment.  404 NO_TURN when nothing holds the session
+// (the request may not have reached the gateway yet; the browser retries).
+router.post('/session/:sessionId/stop', requireAuth, requireSessionOwner, async (req, res) => {
+    const logger = createLogger('SessionStop');
     try {
-        const {
-            query,
-            model,
-            user_id,
-            session_id,
-            rag_db,
-            num_docs,
-            save_chat
-        } = parseRagRequestPayload(req.body);
-
-        if (!query || !model || !user_id || !rag_db) {
-            return res.status(400).json({
-                message: 'Missing required fields',
-                required: ['query', 'model', 'user_id', 'rag_db'],
-                accepted_rag_db_fields: ['rag_db', 'database_name', 'db_name']
-            });
+        const jobId = await stopSessionTurn(req.params.sessionId);
+        if (!jobId) {
+            return res.status(404).json({ code: 'NO_TURN', message: 'No turn is running in this chat' });
         }
-
-        res.set({
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache, no-transform',
-            'Connection': 'keep-alive',
-            'X-Accel-Buffering': 'no'
-        });
-
-        if (typeof res.flushHeaders === 'function') {
-            res.flushHeaders();
-        }
-
-        const streamCallback = (eventType, data) => {
-            if (res.writableEnded || res.destroyed) return;
-            try {
-                writeSseEvent(res, eventType, data);
-                if (eventType === 'done' || eventType === 'error' || eventType === 'cancelled') {
-                    res.end();
-                }
-            } catch (_error) {
-                // Connection already closed
-            }
-        };
-
-        res.write(': connected\n\n');
-        if (typeof res.flush === 'function') {
-            res.flush();
-        }
-
-        const job = await addRagJob({
-            query,
-            rag_db,
-            num_docs,
-            user_id,
-            model,
-            session_id,
-            save_chat
-        }, {
-            streamCallback
-        });
-
-        logger.info('Streaming RAG job queued', {
-            jobId: job.id,
-            session_id,
-            user_id
-        });
-
-        let heartbeatInterval = setInterval(() => {
-            if (res.writableEnded || res.destroyed) {
-                clearInterval(heartbeatInterval);
-                return;
-            }
-            try {
-                res.write(': heartbeat\n\n');
-                if (typeof res.flush === 'function') {
-                    res.flush();
-                }
-            } catch (_error) {
-                clearInterval(heartbeatInterval);
-            }
-        }, 15000);
-
-        req.on('close', () => {
-            clearInterval(heartbeatInterval);
-        });
+        logger.info('Session stop (Stop before started)', { sessionId: req.params.sessionId, jobId });
+        return res.status(202).json({ message: 'Stop requested', job_id: jobId });
     } catch (error) {
-        logger.error('Failed to queue streaming RAG job', {
-            error: error.message,
-            stack: error.stack
-        });
-
-        if (res.headersSent) {
-            try {
-                writeSseEvent(res, 'error', {
-                    message: 'Failed to queue streaming RAG job',
-                    error: error.message
-                });
-                res.end();
-            } catch (_e) {
-                // Connection already closed
-            }
-        } else {
-            res.status(500).json({
-                message: 'Failed to queue streaming RAG job',
-                error: error.message
-            });
-        }
+        logger.error('Session stop failed', { error: error.message, sessionId: req.params.sessionId });
+        return res.status(500).json({ message: 'Failed to request stop' });
     }
 });
 
-router.post('/chat-image', authenticate, async (req, res) => {
-    try {
-        const { query, model, session_id, user_id, system_prompt, save_chat = true, image } = req.body;
-        // const image = req.file ? req.file.buffer.toString('base64') : null;
-        const response = await ChatService.handleChatImageRequest({
-            query,
-            model,
-            session_id,
-            user_id,
-            image,
-            system_prompt,
-            save_chat
-        });
-        res.status(200).json(response);
-    } catch (error) {
-        console.error('Error:', error);
-        res.status(500).json({ message: 'Internal server error', error });
-    }
-});
+// GET /job/:jobId/stream — removed (Bull stream reconnection, dead code)
+// All RAG queue routes removed (RAG pipeline no longer used)
+
+// POST /rag, POST /rag/stream, POST /chat-image — removed (deprecated, no longer called by frontend)
+// POST /copilot, /chat, /chat-only, /demo, /setup-copilot-stream, /copilot-stream,
+// /mcp/replay-tool-call, /submit-workflow/:id, /workflow-complete, GET /rag-chunk-search
+// — removed 2026-10-08 (no callers; /chat-only was an open LLM relay and
+// /workflow-complete an unauthenticated message writer — the Bull poller in
+// workflowMonitorService delivers completion messages)
 
 // ========== SESSION MANAGEMENT ENDPOINTS ==========
 // Chat session creation, retrieval, and management
 
-router.get('/start-chat', authenticate, (req, res) => {
+router.get('/start-chat', requireAuth, (req, res) => {
     const sessionId = uuidv4();
-    res.status(200).json({ message: 'created session id', session_id: sessionId });
+    res.status(200).json({ message: 'created session id', session_id: sessionId, user_id: req.user });
 });
 
-router.post('/register-session', authenticate, async (req, res) => {
+router.post('/register-session', requireAuth, requireSessionOwner, async (req, res) => {
     try {
-        const { session_id, user_id, title } = req.body || {};
-        if (!session_id || !user_id) {
-            return res.status(400).json({ message: 'session_id and user_id are required' });
+        const { session_id, title } = req.body || {};
+        if (!session_id) {
+            return res.status(400).json({ message: 'session_id is required' });
         }
+        const resolved = resolveUserId(req, req.body.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
 
         const registration = await registerChatSession(session_id, user_id, title || 'New Chat');
         return res.status(200).json({
@@ -1336,12 +629,15 @@ router.post('/register-session', authenticate, async (req, res) => {
     }
 });
 
-router.post('/add-workflow-to-session', authenticate, async (req, res) => {
+router.post('/add-workflow-to-session', requireAuth, requireSessionOwner, async (req, res) => {
     try {
-        const { session_id, workflow_id, user_id } = req.body || {};
-        if (!session_id || !workflow_id || !user_id) {
-            return res.status(400).json({ message: 'session_id, workflow_id, and user_id are required' });
+        const { session_id, workflow_id } = req.body || {};
+        if (!session_id || !workflow_id) {
+            return res.status(400).json({ message: 'session_id and workflow_id are required' });
         }
+        const resolved = resolveUserId(req, req.body.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
 
         const session = await getChatSession(session_id);
         if (!session) {
@@ -1363,78 +659,18 @@ router.post('/add-workflow-to-session', authenticate, async (req, res) => {
     }
 });
 
-router.get('/rag-chunk-search', authenticate, async (req, res) => {
-    try {
-        const chunk_id = typeof req.query.chunk_id === 'string' ? req.query.chunk_id.trim() : '';
-        const rag_db = typeof req.query.rag_db === 'string'
-            ? req.query.rag_db.trim()
-            : (typeof req.query.database_name === 'string' ? req.query.database_name.trim() : '');
-        const rag_api_name = typeof req.query.rag_api_name === 'string' ? req.query.rag_api_name.trim() : '';
-        const doc_id = typeof req.query.doc_id === 'string' ? req.query.doc_id.trim() : '';
-        const source_id = typeof req.query.source_id === 'string' ? req.query.source_id.trim() : '';
-        const session_id = typeof req.query.session_id === 'string' ? req.query.session_id.trim() : '';
-        const user_id = typeof req.query.user_id === 'string' ? req.query.user_id.trim() : '';
-        const message_id = typeof req.query.message_id === 'string' ? req.query.message_id.trim() : '';
-        const limitParam = parseInt(req.query.limit, 10);
-        const offsetParam = parseInt(req.query.offset, 10);
-        const limit = (!isNaN(limitParam) && limitParam > 0) ? Math.min(limitParam, 200) : 50;
-        const offset = (!isNaN(offsetParam) && offsetParam >= 0) ? offsetParam : 0;
-        const include_content = parseBooleanFlag(req.query.include_content, false);
-
-        if (!chunk_id && !rag_db && !rag_api_name && !doc_id && !source_id && !session_id && !user_id && !message_id) {
-            return res.status(400).json({
-                message: 'At least one filter is required',
-                accepted_filters: ['chunk_id', 'rag_db', 'rag_api_name', 'doc_id', 'source_id', 'session_id', 'user_id', 'message_id']
-            });
-        }
-
-        const result = await searchRagChunkReferences({
-            chunk_id: chunk_id || undefined,
-            rag_db: rag_db || undefined,
-            rag_api_name: rag_api_name || undefined,
-            doc_id: doc_id || undefined,
-            source_id: source_id || undefined,
-            session_id: session_id || undefined,
-            user_id: user_id || undefined,
-            message_id: message_id || undefined,
-            limit,
-            offset,
-            include_content
-        });
-
-        return res.status(200).json({
-            filters: {
-                chunk_id: chunk_id || null,
-                rag_db: rag_db || null,
-                rag_api_name: rag_api_name || null,
-                doc_id: doc_id || null,
-                source_id: source_id || null,
-                session_id: session_id || null,
-                user_id: user_id || null,
-                message_id: message_id || null
-            },
-            total: result.total,
-            limit: result.limit,
-            offset: result.offset,
-            has_more: result.has_more,
-            items: result.items
-        });
-    } catch (error) {
-        console.error('Error searching RAG chunk references:', error);
-        return res.status(500).json({ message: 'Failed to search RAG chunk references', error: error.message });
-    }
-});
-
-router.get('/get-session-messages', authenticate, async (req, res) => {
+router.get('/get-session-messages', requireAuth, requireSessionOwner, async (req, res) => {
     try {
         const session_id = req.query.session_id;
-        const user_id = req.query.user_id;
         if (!session_id) {
             return res.status(400).json({ message: 'session_id is required' });
         }
+        const resolved = resolveUserId(req, req.query.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
 
         const session = await getChatSession(session_id);
-        if (user_id && session && session.user_id && session.user_id !== user_id) {
+        if (session && session.user_id && session.user_id !== user_id) {
             return res.status(403).json({ message: 'Not authorized to access this session' });
         }
         const workflowIds = session?.workflow_ids || [];
@@ -1446,14 +682,6 @@ router.get('/get-session-messages', authenticate, async (req, res) => {
         const offset = (!isNaN(offsetParam) && offsetParam >= 0) ? offsetParam : 0;
 
         const messages = await getSessionMessages(session_id);
-
-        // Debug: Log messages with tool_call before sending to frontend
-        console.log('********** Messages being sent to frontend **********');
-        messages.forEach((msg, idx) => {
-            if (msg.tool_call) {
-                console.log(`Message ${idx} has tool_call:`, msg.tool_call);
-            }
-        });
 
         const workflowRows = mapWorkflowIdsToGridRows(workflowIds);
         const workflowGrid = buildGridEnvelope('workflow', {
@@ -1468,15 +696,20 @@ router.get('/get-session-messages', authenticate, async (req, res) => {
             items: workflowRows
         });
 
+        // Include active_job_id so the frontend knows if this session
+        // has an in-flight turn (for busy indicator / poll-on-return).
+        const activeJobId = session?.active_job_id || null;
+        // Plan/Execute toggle state — the frontend restores it on session switch.
+        const executionMode = normalizeExecutionMode(session?.execution_mode);
+
         if (!includeFiles) {
             const payload = {
                 messages,
                 workflow_ids: workflowIds,
-                workflow_grid: workflowGrid
+                workflow_grid: workflowGrid,
+                active_job_id: activeJobId,
+                execution_mode: executionMode
             };
-            console.log('********** ENTIRE PAYLOAD TO CLIENT (without files) **********');
-            console.log(JSON.stringify(payload, null, 2));
-            console.log('********** END PAYLOAD **********');
             return res.status(200).json(payload);
         }
 
@@ -1489,6 +722,8 @@ router.get('/get-session-messages', authenticate, async (req, res) => {
             messages,
             workflow_ids: workflowIds,
             workflow_grid: workflowGrid,
+            active_job_id: activeJobId,
+            execution_mode: executionMode,
             session_files: sessionFiles.files,
             session_files_pagination: {
                 total: sessionFiles.total,
@@ -1501,9 +736,6 @@ router.get('/get-session-messages', authenticate, async (req, res) => {
                 total_size_bytes: totalSize
             }
         };
-        console.log('********** ENTIRE PAYLOAD TO CLIENT (with files) **********');
-        console.log(JSON.stringify(payload, null, 2));
-        console.log('********** END PAYLOAD **********');
         res.status(200).json(payload);
     } catch (error) {
         console.error('Error retrieving session messages:', error);
@@ -1511,79 +743,17 @@ router.get('/get-session-messages', authenticate, async (req, res) => {
     }
 });
 
-router.get('/get-session-files', authenticate, async (req, res) => {
+router.get('/get-session-title', requireAuth, requireSessionOwner, async (req, res) => {
     try {
         const session_id = req.query.session_id;
-        const user_id = req.query.user_id;
         if (!session_id) {
             return res.status(400).json({ message: 'session_id is required' });
         }
 
-        const limitParam = parseInt(req.query.limit, 10);
-        const offsetParam = parseInt(req.query.offset, 10);
-        const limit = (!isNaN(limitParam) && limitParam > 0) ? Math.min(limitParam, 100) : 20;
-        const offset = (!isNaN(offsetParam) && offsetParam >= 0) ? offsetParam : 0;
-
+        // Verify session ownership
         const session = await getChatSession(session_id);
-        if (user_id && session && session.user_id && session.user_id !== user_id) {
+        if (session && session.user_id && session.user_id !== req.user) {
             return res.status(403).json({ message: 'Not authorized to access this session' });
-        }
-
-        const [sessionFiles, totalSize] = await Promise.all([
-            getSessionFilesPaginated(session_id, limit, offset),
-            getSessionStorageSize(session_id)
-        ]);
-
-        const fileGrid = buildGridEnvelope('session_file', {
-            source: 'bvbrc-copilot-session',
-            resultType: 'list_result',
-            selectable: true,
-            multiSelect: true,
-            sortable: true,
-            pagination: {
-                total: sessionFiles.total,
-                limit: sessionFiles.limit,
-                offset: sessionFiles.offset,
-                has_more: sessionFiles.has_more
-            },
-            columns: [
-                { key: 'file_name', label: 'File', sortable: true },
-                { key: 'tool_id', label: 'Tool', sortable: true },
-                { key: 'created_at', label: 'Created', sortable: true },
-                { key: 'size_bytes', label: 'Size (bytes)', sortable: true },
-                { key: 'record_count', label: 'Records', sortable: true },
-                { key: 'data_type', label: 'Type', sortable: true },
-                { key: 'is_error', label: 'Error Output', sortable: true }
-            ],
-            items: sessionFiles.files
-        });
-
-        res.status(200).json({
-            session_id,
-            files: sessionFiles.files,
-            pagination: {
-                total: sessionFiles.total,
-                limit: sessionFiles.limit,
-                offset: sessionFiles.offset,
-                has_more: sessionFiles.has_more
-            },
-            summary: {
-                total_files: sessionFiles.total,
-                total_size_bytes: totalSize
-            },
-            grid: fileGrid
-        });
-    } catch (error) {
-        console.error('Error retrieving session files:', error);
-        res.status(500).json({ message: 'Failed to retrieve session files', error: error.message });
-    }
-});
-
-router.get('/get-session-title', authenticate, async (req, res) => {
-    try {
-        const session_id = req.query.session_id;
-        if (!session_id) {
-            return res.status(400).json({ message: 'session_id is required' });
         }
 
         const title = await getSessionTitle(session_id);
@@ -1594,12 +764,11 @@ router.get('/get-session-title', authenticate, async (req, res) => {
     }
 });
 
-router.get('/get-all-sessions', authenticate, async (req, res) => {
+router.get('/get-all-sessions', requireAuth, async (req, res) => {
     try {
-        const user_id = req.query.user_id;
-        if (!user_id) {
-            return res.status(400).json({ message: 'user_id is required' });
-        }
+        const resolved = resolveUserId(req, req.query.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
 
         // Parse pagination parameters
         const limitParam = parseInt(req.query.limit, 10);
@@ -1616,12 +785,11 @@ router.get('/get-all-sessions', authenticate, async (req, res) => {
     }
 });
 
-router.get('/get-user-workflows', authenticate, async (req, res) => {
+router.get('/get-user-workflows', requireAuth, async (req, res) => {
     try {
-        const user_id = req.query.user_id;
-        if (!user_id) {
-            return res.status(400).json({ message: 'user_id is required' });
-        }
+        const resolved = resolveUserId(req, req.query.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
 
         const limitParam = parseInt(req.query.limit, 10);
         const offsetParam = parseInt(req.query.offset, 10);
@@ -1630,6 +798,46 @@ router.get('/get-user-workflows', authenticate, async (req, res) => {
         const statusFilter = req.query.status ? String(req.query.status).toLowerCase().trim() : '';
 
         const authHeader = req.headers ? req.headers.authorization : '';
+        const workflowBaseUrl = process.env.WORKFLOW_URL || config.workflow_url || 'https://dev-7.bv-brc.org/api/v1';
+
+        // Primary: query the Workflow Engine's list-by-user endpoint directly.
+        // This returns all workflows owned by the user (matched via auth_token
+        // ``un=`` field or the explicit ``owner`` field on the document).
+        try {
+            const engineUrl = `${workflowBaseUrl}/workflows`;
+            const params = { owner: user_id, limit, skip: offset };
+            if (statusFilter) params.status = statusFilter;
+
+            const engineResponse = await axios.get(engineUrl, {
+                params,
+                headers: {
+                    Accept: 'application/json',
+                    ...(authHeader ? { Authorization: authHeader } : {})
+                },
+                timeout: 15000
+            });
+
+            if (engineResponse.data && Array.isArray(engineResponse.data.workflows)) {
+                return res.status(200).json({
+                    user_id,
+                    workflows: engineResponse.data.workflows,
+                    total: engineResponse.data.total || engineResponse.data.workflows.length,
+                    limit,
+                    offset,
+                    has_more: engineResponse.data.has_more || false
+                });
+            }
+        } catch (engineError) {
+            // Workflow Engine list endpoint unavailable — fall back to
+            // session-based workflow discovery below.
+            console.warn(
+                '[get-user-workflows] Workflow Engine list endpoint unavailable, ' +
+                'falling back to session-based lookup:',
+                engineError.message
+            );
+        }
+
+        // Fallback: legacy session-based workflow discovery via chat_sessions.workflow_ids
         const allWorkflows = await getUserWorkflowsWithDetail(user_id, authHeader);
         const filtered = statusFilter
             ? allWorkflows.filter((workflow) => String(workflow.status).toLowerCase() === statusFilter)
@@ -1650,103 +858,44 @@ router.get('/get-user-workflows', authenticate, async (req, res) => {
     }
 });
 
-router.get('/get-user-workflow-summary', authenticate, async (req, res) => {
+// ---------------------------------------------------------------------------
+// Planning Agent endpoints
+// ---------------------------------------------------------------------------
+
+/**
+ * Edit remaining steps of a plan (non-streaming, just updates state).
+ */
+router.post('/plan/:planId/edit', requireAuth, requireSessionOwner, async (req, res) => {
     try {
-        const user_id = req.query.user_id;
-        if (!user_id) {
-            return res.status(400).json({ message: 'user_id is required' });
+        const { planId } = req.params;
+        const { plan, session_id } = req.body;
+
+        if (!plan) {
+            return res.status(400).json({ message: 'plan is required' });
         }
 
-        const authHeader = req.headers ? req.headers.authorization : '';
-        const workflows = await getUserWorkflowsWithDetail(user_id, authHeader);
+        const resolved = resolveUserId(req, req.body.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
 
-        const summary = {
-            pending: 0,
-            running: 0,
-            completed: 0,
-            failed: 0
-        };
+        let saved = plan;
+        if (session_id) {
+            const { updatePlanInSession } = require('../services/dbUtils');
+            // The PlanCard saves the whole plan but never holds step_outputs
+            // (stored from plan_step_* events, D4 Phase 3): keep them.
+            const { keepStoredOutputs, findPlanMessage } = require('../services/planSteps');
+            const session = await getChatSession(session_id);
+            const stored = findPlanMessage(session && session.messages, planId);
+            saved = keepStoredOutputs(plan, stored && stored.plan);
+            await updatePlanInSession(session_id, planId, saved);
+        }
 
-        workflows.forEach((workflow) => {
-            const key = workflow.status;
-            if (Object.prototype.hasOwnProperty.call(summary, key)) {
-                summary[key] += 1;
-            }
-        });
-
-        return res.status(200).json({
-            user_id,
-            summary,
-            total: workflows.length
-        });
+        res.json({ status: 'updated', plan: saved });
     } catch (error) {
-        console.error('Error retrieving user workflow summary:', error);
-        return res.status(500).json({ message: 'Failed to retrieve user workflow summary', error: error.message });
+        return res.status(500).json({ message: 'Internal server error', error: error.message });
     }
 });
 
-router.post('/submit-workflow/:workflowId', authenticate, async (req, res) => {
-    try {
-        const { workflowId } = req.params;
-        if (!workflowId) {
-            return res.status(400).json({ message: 'workflowId is required' });
-        }
-
-        const authHeader = req.headers ? req.headers.authorization : '';
-        if (!authHeader) {
-            return res.status(401).json({ message: 'Authorization header is required' });
-        }
-
-        const workflowBaseUrl = process.env.WORKFLOW_URL || config.workflow_url || 'https://dev-7.bv-brc.org/api/v1';
-
-        // Proxy the submit request to the workflow engine
-        const submitUrl = `${workflowBaseUrl}/workflows/${encodeURIComponent(workflowId)}/submit`;
-        const response = await axios.post(
-            submitUrl,
-            {},
-            {
-                headers: {
-                    'Authorization': authHeader,
-                    'Content-Type': 'application/json'
-                },
-                timeout: 30000
-            }
-        );
-
-        return res.status(200).json({
-            workflow_id: workflowId,
-            status: response.data?.status || 'pending',
-            message: response.data?.message || 'Workflow submitted for execution',
-            submitted_at: new Date().toISOString(),
-            ...response.data
-        });
-    } catch (error) {
-        console.error('Error submitting workflow:', error.message);
-
-        // Forward workflow engine error details if available
-        if (error.response) {
-            return res.status(error.response.status || 500).json({
-                message: 'Workflow submission failed',
-                error: error.response.data?.detail || error.response.data?.message || error.message,
-                workflow_id: req.params.workflowId
-            });
-        }
-
-        return res.status(500).json({
-            message: 'Failed to submit workflow',
-            error: error.message,
-            workflow_id: req.params.workflowId
-        });
-    }
-});
-
-router.post('/put-chat-entry', async (req, res) => {
-    console.log('Inserting chat entry');
-    console.log(req.body);
-    // Implement insertion logic
-});
-
-router.post('/generate-title-from-messages', authenticate, async (req, res) => {
+router.post('/generate-title-from-messages', requireAuth, async (req, res) => {
     try {
         const { model, messages, user_id } = req.body;
         const message_str = messages.map(msg => `message: ${msg}`).join('\n\n');
@@ -1757,14 +906,17 @@ router.post('/generate-title-from-messages', authenticate, async (req, res) => {
         const queryType = modelData['queryType'];
         let response;
 
+        // Skip title generation for Argo models (endpoint not reachable from this host)
+        if (queryType === 'argo') {
+            return res.status(200).json({ message: 'skipped', response: 'New Chat' });
+        }
+
         if (queryType === 'client') {
             const openai_client = ChatService.getOpenaiClient(modelData);
             const queryMsg = [{ role: 'user', content: query }];
             response = await ChatService.queryModel(openai_client, model, queryMsg);
         } else if (queryType === 'request') {
             response = await ChatService.queryRequest(modelData.endpoint, model, '', query);
-        } else if (queryType === 'argo') {
-            response = await ChatService.queryRequestArgo(modelData.endpoint, model, '', query);
         } else {
             return res.status(500).json({ message: 'Invalid query type', queryType });
         }
@@ -1776,9 +928,12 @@ router.post('/generate-title-from-messages', authenticate, async (req, res) => {
     }
 });
 
-router.post('/update-session-title', authenticate, async (req, res) => {
+router.post('/update-session-title', requireAuth, requireSessionOwner, async (req, res) => {
     try {
-        const { title, session_id, user_id } = req.body;
+        const { title, session_id } = req.body;
+        const resolved = resolveUserId(req, req.body.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
         const updateResult = await updateSessionTitle(session_id, user_id, title);
 
         if (updateResult.matchedCount === 0) {
@@ -1792,12 +947,87 @@ router.post('/update-session-title', authenticate, async (req, res) => {
     }
 });
 
-router.post('/delete-session', authenticate, async (req, res) => {
+/**
+ * Persist the Plan/Execute toggle for a chat session.
+ * Body: { session_id, execution_mode: 'plan' | 'execute' }
+ */
+// "No" on an execution_blocked card's question (D4).  Nothing runs and no
+// LLM turn is spent; the answer is recorded on the stored card so a reload
+// shows it as answered and a later "Yes" is refused.  The actions identify
+// the card the same way a replay does.
+router.post('/execution-question/answer', requireAuth, requireSessionOwner, async (req, res) => {
+    const logger = createLogger('ExecutionQuestion', req.body.session_id);
     try {
-        const { session_id, user_id } = req.body;
+        const { session_id, actions, answer } = req.body;
+        const resolved = resolveUserId(req, req.body.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        if (!session_id) {
+            return res.status(400).json({ message: 'session_id is required' });
+        }
+        if (answer !== 'no') {
+            return res.status(400).json({ message: "answer must be 'no' (Yes and Other go through /copilot-agent)" });
+        }
+        const checked = validateReplayActions(actions);
+        if (checked.error) {
+            return res.status(400).json({ message: checked.error });
+        }
+        const session = await getChatSession(session_id);
+        const cardMessage = findStoredCard(checked.actions, session && session.messages);
+        if (!cardMessage) {
+            return res.status(409).json({ code: 'REPLAY_NOT_FOUND', message: 'That prepared job is no longer in this chat.' });
+        }
+        const answered = cardAnswer(cardMessage);
+        if (answered) {
+            return res.status(409).json({ code: 'REPLAY_ALREADY_RUN', message: 'That question was already answered.' });
+        }
+        await markExecutionCardAnswered(session_id, cardMessage.message_id, { answer: 'no' });
+        logger.info('Execution question answered no', { message_id: cardMessage.message_id, count: checked.actions.length });
+        res.status(200).json({ session_id, message_id: cardMessage.message_id, answer: 'no' });
+    } catch (error) {
+        logger.error('Failed to record execution question answer', { error: error.message });
+        res.status(500).json({ message: 'Failed to record the answer', error: error.message });
+    }
+});
+
+router.post('/update-session-execution-mode', requireAuth, requireSessionOwner, async (req, res) => {
+    try {
+        const { session_id, execution_mode } = req.body;
+        const resolved = resolveUserId(req, req.body.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
+
+        if (!session_id) {
+            return res.status(400).json({ message: 'session_id is required' });
+        }
+        if (!isValidExecutionMode(execution_mode)) {
+            return res.status(400).json({ message: `execution_mode must be one of: plan, execute` });
+        }
+
+        // The session may not exist yet (toggle flipped before the first
+        // message) — register it so the mode is not lost.
+        await registerChatSession(session_id, user_id);
+        const updateResult = await setSessionExecutionMode(session_id, user_id, execution_mode);
+
+        if (updateResult.matchedCount === 0) {
+            return res.status(404).json({ message: 'Session not found or user not authorized' });
+        }
+
+        res.status(200).json({ session_id, execution_mode });
+    } catch (error) {
+        console.error('Error updating session execution mode:', error);
+        res.status(500).json({ message: 'Failed to update session execution mode', error: error.message });
+    }
+});
+
+router.post('/delete-session', requireAuth, requireSessionOwner, async (req, res) => {
+    try {
+        const { session_id } = req.body;
         if (!session_id) {
             return res.status(400).json({ message: 'Session ID is required' });
         }
+        const resolved = resolveUserId(req, req.body.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
 
         const deleteResult = await deleteSession(session_id, user_id);
 
@@ -1812,70 +1042,23 @@ router.post('/delete-session', authenticate, async (req, res) => {
     }
 });
 
-router.post('/generate-title-from-messages', authenticate, async (req, res) => {
-    try {
-        const { model, messages, user_id } = req.body;
-        const message_str = messages.map(msg => `message: ${msg}`).join('\n\n');
-        const query = `Provide a very short, concise, descriptive title based on the content ` +
-            `of the messages. Only return the title, no other text.\n\n${message_str}`;
-
-        const modelData = await getModelData(model);
-        const queryType = modelData['queryType'];
-        let response;
-
-        if (queryType === 'client') {
-            const openai_client = ChatService.getOpenaiClient(modelData);
-            const queryMsg = [{ role: 'user', content: query }];
-            response = await ChatService.queryModel(openai_client, model, queryMsg);
-        } else if (queryType === 'request') {
-            response = await ChatService.queryRequest(modelData.endpoint, model, '', query);
-        } else {
-            return res.status(500).json({ message: 'Invalid query type', queryType });
-        }
-
-        res.status(200).json({ message: 'success', response });
-    } catch (error) {
-        console.error('Error:', error);
-        res.status(500).json({ message: 'Internal server error', error });
-    }
-});
-
 // ========== USER PROMPTS MANAGEMENT ==========
 // Saved prompts and templates for users
-
-router.get('/get-user-prompts', authenticate, async (req, res) => {
-    try {
-        const user_id = req.query.user_id;
-        const prompts = await getUserPrompts(user_id);
-        res.status(200).json({ prompts });
-    } catch (error) {
-        console.error('Error getting user prompts:', error);
-        res.status(500).json({ message: 'Failed getting user prompts', error: error.message });
-    }
-});
-
-router.post('/save-prompt', authenticate, async (req, res) => {
-    try {
-        const { name, text, user_id } = req.body;
-        const updateResult = await saveUserPrompt(user_id, name, text);
-        res.status(200).json({ update_result: updateResult, title: name, content: text });
-    } catch (error) {
-        console.error('Error saving user prompt:', error);
-        res.status(500).json({ message: 'Failed saving user prompt', error: error.message });
-    }
-});
 
 // ========== RATING & FEEDBACK ENDPOINTS ==========
 // User feedback and rating system
 
-router.post('/rate-conversation', authenticate, async (req, res) => {
+router.post('/rate-conversation', requireAuth, requireSessionOwner, async (req, res) => {
     try {
-        const { session_id, user_id, rating } = req.body;
+        const { session_id, rating } = req.body;
+        const resolved = resolveUserId(req, req.body.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
 
         // Validate required fields
-        if (!session_id || !user_id || rating === undefined) {
+        if (!session_id || rating === undefined) {
             return res.status(400).json({
-                message: 'session_id, user_id, and rating are required'
+                message: 'session_id and rating are required'
             });
         }
 
@@ -1899,14 +1082,17 @@ router.post('/rate-conversation', authenticate, async (req, res) => {
     }
 });
 
-router.post('/rate-message', authenticate, async (req, res) => {
+router.post('/rate-message', requireAuth, async (req, res) => {
     try {
-        const { user_id, message_id, rating } = req.body;
+        const { message_id, rating } = req.body;
+        const resolved = resolveUserId(req, req.body.user_id);
+        if (resolved.error) return res.status(resolved.status).json({ message: resolved.error });
+        const user_id = resolved.userId;
 
         // Validate required fields
-        if (!user_id || !message_id || rating === undefined) {
+        if (!message_id || rating === undefined) {
             return res.status(400).json({
-                message: 'user_id, message_id, and rating are required'
+                message: 'message_id and rating are required'
             });
         }
 
@@ -1931,28 +1117,94 @@ router.post('/rate-message', authenticate, async (req, res) => {
     }
 });
 
-// ========== DEMO & UTILITY ENDPOINTS ==========
-// Demo functionality and utility endpoints
+// ========== UTILITY ENDPOINTS ==========
 
-router.post('/demo', authenticate, async (req, res) => {
-    try {
-        const { text, rag_flag } = req.body;
-        const lambdaResponse = await ChatService.handleLambdaDemo(text, rag_flag);
-        res.status(200).json({ content: lambdaResponse });
-    } catch (error) {
-        console.log(error);
-        res.status(500).json({ message: 'Internal server error in demo', error });
-    }
-});
-
-router.post('/get-path-state', authenticate, async (req, res) => {
+router.post('/get-path-state', requireAuth, async (req, res) => {
     try {
         const { path } = req.body;
-        const pathState = await ChatService.getPathState(path);
+        const { getPathState } = require('../services/pathStateService');
+        const pathState = await getPathState(path);
         res.status(200).json({ message: 'success', pathState });
     } catch (error) {
         console.error('Error:', error);
         res.status(500).json({ message: 'Internal server error', error });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Workflow watch status -- lightweight polling endpoint for the frontend
+// PlanCard to check whether a watched workflow has completed.
+// ---------------------------------------------------------------------------
+router.get('/workflow-watch/:submissionId/status', requireAuth, async (req, res) => {
+    const logger = createLogger('WorkflowWatchStatus');
+    try {
+        const { submissionId } = req.params;
+        if (!submissionId) {
+            return res.status(400).json({ error: 'submissionId is required' });
+        }
+
+        const db = await connectToDatabase();
+        const watch = await db.collection('workflow_watches').findOne({
+            submission_id: submissionId
+        });
+
+        if (!watch || !watch.session_id || !(await canAccessSession(watch.session_id, req.user))) {
+            return res.status(404).json({ error: 'No watch found for this submission' });
+        }
+
+        // Return a lightweight status response
+        return res.json({
+            submission_id: watch.submission_id,
+            workflow_id: watch.workflow_id,
+            status: watch.status,           // "active" | "completed" | "failed"
+            gowe_state: watch.gowe_state,   // "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED"
+            external_ids: watch.external_ids || [],
+            plan_id: watch.plan_id || null,
+            step_id: watch.step_id || null,
+            step_index: watch.step_index,
+            last_checked: watch.last_checked,
+            completed_at: watch.completed_at
+        });
+
+    } catch (error) {
+        logger.error('Error checking workflow watch status', { error: error.message });
+        return res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Session workflow watches -- returns all workflow watches for a given
+// chat session, including external_ids (BV-BRC job IDs).
+// ---------------------------------------------------------------------------
+router.get('/session/:sessionId/workflow-watches', requireAuth, requireSessionOwner, async (req, res) => {
+    const logger = createLogger('SessionWorkflowWatches');
+    try {
+        const { sessionId } = req.params;
+        if (!sessionId) {
+            return res.status(400).json({ error: 'sessionId is required' });
+        }
+
+        const db = await connectToDatabase();
+        const watches = await db.collection('workflow_watches').find({
+            session_id: sessionId
+        }).sort({ created_at: -1 }).toArray();
+
+        const results = watches.map(w => ({
+            submission_id: w.submission_id,
+            workflow_id: w.workflow_id,
+            status: w.status,
+            gowe_state: w.gowe_state,
+            external_ids: w.external_ids || [],
+            created_at: w.created_at,
+            completed_at: w.completed_at,
+            last_checked: w.last_checked
+        }));
+
+        return res.json({ watches: results, count: results.length });
+
+    } catch (error) {
+        logger.error('Error fetching session workflow watches', { error: error.message });
+        return res.status(500).json({ error: 'Internal server error' });
     }
 });
 

@@ -2,8 +2,21 @@
 //var debug = require('debug')('p3-web');
 var app = require('../index');
 var conf = require('../config.json');
-const { discoverTools } = require('../services/mcp/toolDiscovery');
 const { connectToDatabase } = require('../services/database');
+
+// The Python orchestrator is the only chat backend (the legacy MCP agent loop
+// is gone), so a config without it is an error, not a silent fallback.
+if (conf.orchestrator?.enabled !== true || !conf.orchestrator.url) {
+  console.error('[Startup] config.json needs orchestrator.enabled: true and orchestrator.url');
+  process.exit(1);
+}
+
+// The job monitor polls GoWe for every submitted job; it must poll the same
+// GoWe the orchestrator submits to (agents.yaml gowe_url / GOWE_URL).
+if (conf.workflow_monitor?.enabled !== false && !conf.workflow_monitor?.gowe_url) {
+  console.error('[Startup] config.json needs workflow_monitor.gowe_url (or workflow_monitor.enabled: false)');
+  process.exit(1);
+}
 
 app.set('port', conf.http_port || 7032);
 
@@ -14,19 +27,26 @@ async function initializeServer() {
   try {
     await connectToDatabase();
     console.log('[Startup] MongoDB connection pool initialized successfully');
+    // Indexes, stale busy flags, finished watches' tokens; repeats every 5 min.
+    require('../services/startupMaintenance').startMaintenance();
   } catch (error) {
     console.error('[Startup] Failed to connect to MongoDB:', error.message);
     console.warn('[Startup] Continuing without MongoDB - database features will be unavailable');
   }
   
-  // Initialize MCP tools
-  console.log('[Startup] Initializing MCP tool discovery...');
+  console.log(`[Startup] Orchestrator URL: ${conf.orchestrator.url}`);
+
+  // Optional: check orchestrator health at startup
   try {
-    await discoverTools();
-    console.log('[Startup] MCP tools discovered successfully');
-  } catch (error) {
-    console.error('[Startup] Failed to discover MCP tools:', error.message);
-    console.warn('[Startup] Continuing without MCP tools - agent features will be limited');
+    const { checkOrchestratorHealth } = require('../services/orchestratorClient');
+    const health = await checkOrchestratorHealth();
+    if (health.healthy) {
+      console.log(`[Startup] Orchestrator is healthy (${health.agents?.healthy || 0}/${health.agents?.total || 0} agents)`);
+    } else {
+      console.warn(`[Startup] Orchestrator is not healthy: ${health.error || health.status}`);
+    }
+  } catch (err) {
+    console.warn(`[Startup] Could not reach orchestrator: ${err.message}`);
   }
   
   // Start the server
@@ -41,6 +61,7 @@ async function initializeServer() {
     console.log('[Startup]   - /copilot-api/health/live (liveness)');
     console.log('[Startup]   - /copilot-api/health/ready (readiness)');
     console.log('[Startup]   - /copilot-api/health/mongodb (MongoDB-specific)');
+    console.log('[Startup]   - /copilot-api/health/orchestrator (orchestrator)');
   });
 }
 
