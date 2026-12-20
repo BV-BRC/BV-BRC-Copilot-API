@@ -1,167 +1,227 @@
 # BV-BRC Copilot API
 
-A production–ready Node.js/Express service that exposes Large-Language-Model (LLM) functionality and Retrieval-Augmented-Generation (RAG) utilities to **BV-BRC** applications.
+The gateway between the BV-BRC website's Copilot chat and the Copilot
+orchestrator. It is a Node.js / Express service that:
 
-The service acts as a wrapper around multiple back-end model providers, MongoDB persistence, and optional Chroma/FAISS vector stores.  All requests are protected by BV-BRC single-sign-on tokens and can be horizontally scaled with **PM2**.
+- checks the user's BV-BRC token and that the chat session is theirs,
+- sends each chat turn to the Python orchestrator
+  ([bvbrc-agents](https://github.com/cucinellclark/bvbrc-agents)) and streams
+  the answer back to the browser as server-sent events (SSE),
+- stores sessions and messages in MongoDB,
+- watches submitted GoWe jobs and adds a message to the chat when one finishes.
 
----
+The gateway does not call tools or run an agent loop itself. The orchestrator
+does that; the gateway makes only one kind of model call of its own, to write
+chat titles.
 
-## ✨ Key Features
+## Changes from the earlier version
 
-• **Multi-provider chat** – route prompts to any model registered in the `modelList` MongoDB collection 
+This version replaces the earlier gateway. A deployment of the earlier one
+cannot be updated in place:
 
-• **Retrieval-Augmented Generation (RAG)** – Attach document context retrieved from vector databases that are listed in the `ragList` collection.
+- **Removed routes:** `/copilot`, `/chat`, `/chat-only`, `/rag`, `/rag/stream`,
+  `/chat-image`, `/demo`, `/copilot-stream`, `/setup-copilot-stream`, and the
+  separate plan routes. All chat goes through `POST /copilot-agent`.
+- **Removed parts:** the `utilities/` Flask server, the gateway's own MCP
+  client, Chroma / FAISS retrieval, and the Bull queue for chat turns.
+- **New requirements:** a running orchestrator, a secret shared with it, Redis,
+  and (for job monitoring) a GoWe server.
+- **Streaming only:** `POST /copilot-agent` with `stream: false` returns 400.
 
-• **Image chat** – Send Base-64 screenshots or figures together with a textual prompt (`/chat-image`).
+## Requirements
 
-• **Session management** – Start, list, update, and delete chat sessions.  Messages are streamed to `chat_sessions` with embeddings for later search.
+- Node.js 18 or newer
+- MongoDB
+- Redis (Stop flags, the limit on concurrent chats, the job monitor's queue)
+- The Copilot orchestrator, reachable from the gateway
+- A GoWe server, when the job monitor is on
 
-• **Rating endpoints** – Capture 👍 / 👎 feedback on conversations and individual messages.
-
-• **Token counting, summarisation, and path-state helpers** – Utility calls that keep prompts short and relevant.
-
----
-
-## 📦 Requirements
-
-• Node.js ≥ 18  
-• MongoDB ≥ 5  
-• (optional) Chroma / FAISS instance for RAG  
-• An OpenAI (or compatible) account **or** internal model endpoints
-
----
-
-## 🚀 Quick-start
+## Set up
 
 ```bash
-# 1) clone & install
-$ git clone https://github.com/cucinellclark/bvbrc-copilot-api.git
-$ cd bvbrc-copilot-api && npm install
+git clone https://github.com/BV-BRC/BV-BRC-Copilot-API.git
+cd BV-BRC-Copilot-API
+npm ci
 
-# 2) configuration – copy & edit as needed
-$ cp config.json config.local.json
-$ $EDITOR config.local.json  # edit secrets, URLs, port
+cp config.example.json config.json
+cp mongodb_config.example.json mongodb_config.json
+# edit both (see Configuration), then:
+chmod 600 config.json mongodb_config.json
 
-# 3) run
-$ node bin/launch-copilot         # listens on 7032 by default
-# OR
-$ pm2 start utilities_pm2.config.js   # recommended for production
+node bin/launch-copilot
 ```
 
-The server now responds on `http://localhost:7032/copilot-api/*`.
+Both config files are gitignored. The gateway refuses to start without
+`orchestrator.url`, and without `workflow_monitor.gowe_url` unless the monitor
+is turned off.
 
----
+Check that it is up:
 
-## ⚙️ Configuration (`config.json`)
-
-```json
-{
-  "mongoDBUrl": "mongodb://<user>:<pass>@host:27017/copilot?authSource=copilot",
-  "signingSubjectURL": "https://user.patricbrc.org/public_key",
-  "http_port": 7032,
-  "embedding_url": "http://vector-host:9998/v1/embeddings",
-  "embedding_model": "Salesforce/SFR-Embedding-Mistral",
-  "embedding_apiKey": "<key>"
-}
+```bash
+curl -s http://127.0.0.1:<http_port>/copilot-api/health/ready
 ```
 
-Additional per-provider credentials (API keys, endpoints, …) live in the `modelList` collection so they can be rotated without redeploying the service.
+### Under pm2
 
----
+`copilot.ecosystem.config.js` starts one process named `copilot-gateway`.
+`COPILOT_HOME` is the folder that holds `BV-BRC-Copilot-API/` and `logs/`.
 
-## 🔐 Authentication
+```bash
+COPILOT_HOME=/path/to/home pm2 start copilot.ecosystem.config.js
+```
 
-Every endpoint **requires** a BV-BRC JWT supplied via the `Authorization: Bearer <token>` header.  Tokens are verified against `signingSubjectURL` by the lightweight middleware in `middleware/auth.js`.
+Run a single process. Out-of-band SSE pushes and the job monitor are kept in
+the process's memory, so several instances would split them.
 
----
+## Configuration
 
-## 📑 REST API
+### `config.json`
 
-`/copilot-api/chatbrc/*` routes
+| Key | Meaning |
+|---|---|
+| `http_port` | Port to listen on (default 7032). |
+| `api_url` | Address to listen on (default every interface). |
+| `deployment` | Optional name of this deployment, used to pick rows from `modelList` (see Models). |
+| `signingSubjectURL` | Where BV-BRC token signing keys are fetched. |
+| `orchestrator.enabled` | Must be `true`. |
+| `orchestrator.url` | The orchestrator's address. Required. |
+| `orchestrator.timeout_ms` | Longest a turn may take (default 600000). |
+| `orchestrator.internal_key_file` | File holding the secret shared with the orchestrator (see below). |
+| `redis.host`, `.port`, `.db`, `.password` | Redis connection. |
+| `admission.max_chats` | Chat turns that may run at once (default 8). |
+| `admission.wait_ms` | How long a turn waits for a free place (default 300000). |
+| `admission.slot_ttl_seconds` | When a place held by a crashed turn frees itself (default 600). |
+| `admission.max_waiting_chats` | Turns allowed to wait; beyond this the gateway answers 429 (default 32). |
+| `workflow_monitor.enabled` | Job monitor on or off (default on). |
+| `workflow_monitor.gowe_url` | The GoWe server to poll. It must be the one the orchestrator submits to. |
+| `workflow_monitor.poll_interval_ms` | How often jobs are polled (default 60000). |
+| `workflow_monitor.max_watch_age_hours` | When an unfinished watch is given up (default 72). |
+
+### `mongodb_config.json`
+
+`mongoDBUrl`, `database` and `connectionOptions`. Collections used:
+`chat_sessions`, `workflow_watches`, `modelList`.
+
+### The shared secret
+
+Every request to the orchestrator carries the header `X-Copilot-Internal-Key`.
+The gateway reads the key from, in order:
+
+1. the environment variable `COPILOT_INTERNAL_KEY`,
+2. the file named by `COPILOT_INTERNAL_KEY_FILE`,
+3. the file named by `orchestrator.internal_key_file`,
+4. `~/.copilot_internal_key`.
+
+The orchestrator must read the same key. Create one with
+`openssl rand -hex 32` and make the file readable by the service account only.
+
+### Models
+
+The model menu and every turn read the `modelList` collection. A row is listed
+when `active` is `true`. When several deployments share one collection, a row
+can carry `deployments: ["<name>"]` (listed only on gateways with that
+`deployment`, whatever `active` says) and `default_for: ["<name>"]` (the model
+that deployment starts on). Details: `services/modelSelection.js`.
+
+The browser receives display fields only. Endpoints and API keys stay on the
+server; the gateway looks the model up again by name on each turn. The model
+server's host must also be allowed by the orchestrator (`llm_allowed_hosts`).
+
+### Allowed sites
+
+The sites that may call the gateway from a browser are listed in `index.js`
+(`corsOptions`). Add a new site there.
+
+## Routes
+
+Every route except the health checks needs a BV-BRC token in the
+`Authorization` header. Routes that take a session id also check that the
+session belongs to the caller (403 otherwise).
+
+### Chat: `/copilot-api/chatbrc`
 
 | Method | Path | Purpose |
-|--------|------|---------|
-| POST | `/copilot` | High-level Copilot entry that supports RAG + history. |
-| POST | `/chat` | Plain LLM chat (stores history). |
-| POST | `/chat-only` | One-off chat (no DB interaction). |
-| POST | `/rag` | Retrieval-augmented query using standard vector database. |
-| POST | `/chat-image` | Image + text prompt. |
-| GET  | `/start-chat` | Generate a UUID session id. |
-| GET  | `/get-session-messages` | Messages for a session (`include_files=true` optionally includes paginated file metadata). |
-| GET  | `/get-session-files` | Paginated file metadata for a session (`limit`, `offset`). |
-| GET  | `/get-session-title` | Retrieve session title. |
-| GET  | `/get-all-sessions` | List sessions for a user. |
-| POST | `/generate-title-from-messages` | Auto-title a conversation. |
+|---|---|---|
+| POST | `/copilot-agent` | Run one chat turn; the answer streams back as SSE. Plan actions and answers to question cards are turns on this route too. |
+| POST | `/job/:jobId/abort` | Stop a running turn. |
+| POST | `/session/:sessionId/stop` | Stop a session's turn when its job id is not known yet. |
+| GET | `/start-chat` | Get a new session id. |
+| POST | `/register-session` | Create the session's record. |
+| GET | `/get-session-messages` | A session's messages. |
+| GET | `/get-session-title` | A session's title. |
+| GET | `/get-all-sessions` | The caller's sessions. |
 | POST | `/update-session-title` | Rename a session. |
-| POST | `/delete-session` | Delete a session. |
-| GET  | `/get-user-prompts` | Saved prompt templates. |
-| POST | `/save-prompt` | Save/update a template. |
-| POST | `/rate-conversation` | 1-5 star rating. |
-| POST | `/rate-message` | −1 / 0 / 1 per-message rating. |
-| POST | `/get-path-state` | Helper to inspect remote path status. |
+| POST | `/generate-title-from-messages` | Write a title from the first messages. |
+| POST | `/delete-session` | Archive a session. |
+| POST | `/update-session-execution-mode` | Set a session to Plan or Execute mode. |
+| POST | `/execution-question/answer` | Record a No on a job or group question. |
+| POST | `/plan/:planId/edit` | Edit a stored plan. |
+| POST | `/rate-conversation`, `/rate-message` | Feedback. |
+| POST | `/get-path-state` | Turn a website URL into page context for the agents. |
+| POST | `/add-workflow-to-session` | Attach a job to a session. |
+| GET | `/get-user-workflows` | The caller's jobs. |
+| GET | `/workflow-watch/:submissionId/status` | State of one watched job. |
+| GET | `/session/:sessionId/workflow-watches` | A session's watched jobs. |
 
-`/copilot-api/db/*` routes
+`POST /copilot-agent` accepts text plus up to three attachments in total
+(images, PDFs and text files, 10 MB per document). At most one turn runs per
+session; a second gets `409 TURN_IN_FLIGHT`.
+
+### Models: `/copilot-api/db`
 
 | Method | Path | Purpose |
-|--------|------|---------|
-| POST | `/get-model-list` | Fetch active chat models and RAG databases. |
+|---|---|---|
+| POST | `/get-model-list` | The models this deployment lists. |
 
-**Test endpoint:** `GET /copilot-api/test` → `"Welcome to my API"`.
+### Health: `/copilot-api/health`
 
----
+| Path | Checks |
+|---|---|
+| `/live` | The process answers. |
+| `/ready` | MongoDB is reachable. |
+| `/startup`, `/status` | Start-up state and a fuller report. |
+| `/mongodb` | MongoDB only. |
+| `/orchestrator` | The orchestrator and its agents. |
 
-## Chat Admission Control
+## Plan and Execute mode
 
-The gateway limits concurrent chat turns via a Redis-backed chat-slot queue. This prevents unbounded agent loops from exhausting memory on holly (orchestrator) and holding open SSE connections on ash (gateway).
+Each session is in Plan mode (the default) or Execute mode. In Plan mode an
+agent that wants to submit a job or create a group is stopped, and the user
+gets a Yes / No question card instead. A Yes replays exactly the actions shown
+on the card. The gateway accepts a replay only when it matches a card stored
+in that session, and each question can be answered once. The mode is stored on
+the session and read from MongoDB on every turn.
 
-Configuration in `config.json`:
+## Stopping and limits
 
-```json
-{
-  "admission": {
-    "max_chats": 8,
-    "wait_ms": 30000,
-    "slot_ttl_seconds": 600
-  }
-}
-```
+- **Stop** sets a flag in Redis that the running turn checks every second. The
+  part of the answer already written is kept.
+- **Closing the page** does not stop a turn. It finishes and is saved.
+- **Busy system:** when every place is taken, a turn waits (the stream opens
+  with a `queued` event) for up to `admission.wait_ms`.
 
-| Key | Default | Purpose |
-|-----|---------|---------|
-| `max_chats` | `8` | Max concurrent chat turns allowed |
-| `wait_ms` | `30000` | How long to wait for a slot before rejecting (ms) |
-| `slot_ttl_seconds` | `600` | TTL for slot entries in Redis (self-healing if gateway crashes) |
+## Job monitoring
 
-When at capacity, incoming requests wait up to `wait_ms` for a slot. If no slot opens, the gateway returns HTTP 429 with `{"error": "The system is busy. Please try again in a moment."}`.
+When a turn submits GoWe jobs, the gateway records a watch for each one. A
+poller checks GoWe every minute, writes a "job finished" message into the
+session and pushes it to the browser if a stream is open. Watches drop the
+user's token as soon as the job ends.
 
-Slots are tracked in a Redis sorted set (`copilot:chat_slots`) with TTL-based expiry. If the gateway crashes without releasing a slot, the entry expires after `slot_ttl_seconds` (default 10 minutes). This applies to all five in-request SSE routes: `/copilot-agent`, `/answer-questions`, `/plan/:planId/approve`, `/plan/:planId/execute-next`, and skip-and-continue.
-
----
-
-## 🛠 Development
+## Tests
 
 ```bash
-# run with automatic restarts
-$ npx nodemon bin/launch-copilot
-
-# run tests (jest / mocha TBD)
-$ npm test
+npm test
 ```
 
-The codebase follows a classic MVC-ish layout:
+Jest, no network or database needed.
 
-```
-|-- routes/        # Express routers (chat, db)
-|-- services/      # LLM integrations, Mongo helpers
-|-- middleware/    # Auth & other HTTP middlewares
-|-- prompts/       # Session title prompt
-|-- bin/launch-…   # Entrypoints for PM2 / docker
-```
+## Layout
 
-Pull requests are welcome!  Make sure `npm run lint` passes and add unit tests where appropriate.
-
----
-
-## License
-
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+| Path | Contents |
+|---|---|
+| `bin/launch-copilot` | Entry point: config checks, MongoDB, start-up maintenance, listen. |
+| `index.js` | Express app, allowed sites, route mounting. |
+| `routes/` | Chat, model list and health routes. |
+| `middleware/` | Token check and session ownership. |
+| `services/` | The chat runner, orchestrator client, job monitor and helpers; see `services/README.md`. |
+| `tests/` | Jest tests. |

@@ -34,7 +34,8 @@ const { internalKeyHeaders } = require('./internalKey');
 const { fitForStorage, jsonBytes, minimalMessage } = require('./storedMessage');
 const logger = createLogger('OrchestratorClient');
 
-const ORCHESTRATOR_URL = config.orchestrator?.url || 'http://140.221.78.15:9000';
+// No default: bin/launch-copilot refuses to start without orchestrator.url.
+const ORCHESTRATOR_URL = config.orchestrator?.url;
 const STREAM_ENDPOINT = config.orchestrator?.stream_endpoint || '/orchestrate/stream';
 const BATCH_ENDPOINT = config.orchestrator?.batch_endpoint || '/orchestrate';
 const HEALTH_ENDPOINT = config.orchestrator?.health_endpoint || '/health';
